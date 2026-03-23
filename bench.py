@@ -1,7 +1,12 @@
 """
-简单 HTTPS 压测脚本
-用法: python bench.py [并发数] [总请求数]
-默认: 50 并发，500 请求
+HTTP / HTTPS 压测脚本
+用法: python bench.py [并发数] [总请求数] [http|https]
+默认: 50 并发，500 请求，https（端口 443）
+      指定 http 时自动切换到端口 8080
+示例:
+  python bench.py              # HTTPS 50并发 500请求
+  python bench.py 100 2000     # HTTPS 100并发 2000请求
+  python bench.py 100 2000 http  # HTTP  100并发 2000请求
 """
 import ssl
 import time
@@ -11,21 +16,29 @@ import statistics
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 HOST        = "127.0.0.1"   # 直接用 IP，避免 Windows localhost→::1 的 2s fallback 延迟
-PORT        = 443
 CONCURRENCY = int(sys.argv[1]) if len(sys.argv) > 1 else 50
 TOTAL       = int(sys.argv[2]) if len(sys.argv) > 2 else 500
+SCHEME      = sys.argv[3].lower() if len(sys.argv) > 3 else "https"
+PORT        = 8080 if SCHEME == "http" else 443
 
-# 忽略自签名证书验证
-ctx = ssl.create_default_context()
-ctx.check_hostname = False
-ctx.verify_mode    = ssl.CERT_NONE
+# TLS context（仅 HTTPS 时使用）：忽略自签名证书验证
+_ssl_ctx = ssl.create_default_context()
+_ssl_ctx.check_hostname = False
+_ssl_ctx.verify_mode    = ssl.CERT_NONE
+
+
+def _connect():
+    if SCHEME == "https":
+        return http.client.HTTPSConnection(HOST, PORT, context=_ssl_ctx, timeout=10)
+    else:
+        return http.client.HTTPConnection(HOST, PORT, timeout=10)
 
 
 def do_request(_):
-    """每次新建 TCP+TLS 连接（最严苛场景）"""
+    """每次新建 TCP 连接（最严苛场景）"""
     t0 = time.perf_counter()
     try:
-        conn = http.client.HTTPSConnection(HOST, PORT, context=ctx, timeout=10)
+        conn = _connect()
         conn.request("GET", "/")
         resp = conn.getresponse()
         body = resp.read()
@@ -89,12 +102,12 @@ def run_bench(label, concurrency, total):
 
 def single_baseline():
     """单连接串行，测量纯延迟基线"""
-    print("=== 单连接串行基线（10次）===")
+    print(f"=== 单连接串行基线（10次，{SCHEME.upper()} {HOST}:{PORT}）===")
     times = []
     for _ in range(10):
         t0 = time.perf_counter()
         try:
-            conn = http.client.HTTPSConnection(HOST, PORT, context=ctx, timeout=5)
+            conn = _connect()
             conn.request("GET", "/")
             resp = conn.getresponse()
             resp.read()
@@ -109,7 +122,7 @@ def single_baseline():
 if __name__ == "__main__":
     single_baseline()
     run_bench(
-        f"新建连接压测  并发={CONCURRENCY}  总={TOTAL}",
+        f"新建连接压测  {SCHEME.upper()}  并发={CONCURRENCY}  总={TOTAL}",
         CONCURRENCY, TOTAL
     )
 

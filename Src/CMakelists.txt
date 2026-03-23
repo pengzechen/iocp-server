@@ -16,3 +16,7 @@ link_libraries(ws2_32)
 
 #指定生成目标
 add_executable(server ${helloworld_SRC})
+
+# server2：纯 HTTP，无 SSL，不链接 ssl/crypto
+add_executable(server2 main2.c)
+target_link_libraries(server2 ws2_32)

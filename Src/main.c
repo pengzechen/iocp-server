@@ -229,15 +229,15 @@ static void close_client(LPPER_HANDLE_DATA phd)
     SSL_free(phd->ssl);        /* SSL_free 同时释放绑定的 Memory BIO */
 
     /*
-     * SO_LINGER timeout=0：closesocket 发送 TCP RST 而不是 FIN。
-     * RST 关闭使双方（客户端与服务端）立即跳过 TIME_WAIT 状态，
-     * 临时端口立刻可被复用，彻底解决高并发下 WSAEADDRINUSE (10048) 问题。
-     * 我们只在响应已完整发出后才走到这里（AFTER_WRITE_CLOSE），不会丢数据。
+     * 服务端主动发 FIN（正常 TCP 四次挥手），不使用 SO_LINGER=0 RST。
+     * 好处双重：
+     *   1. FIN 在内核将发送缓冲区数据全部送达后才发出，客户端能读到完整响应。
+     *   2. 服务端是主动关闭方 → 服务端 socket 进入 TIME_WAIT，
+     *      客户端是被动关闭方 → 客户端临时端口立即释放，
+     *      不会出现 WSAEADDRINUSE (10048) 临时端口耗尽问题。
      */
-    struct linger sl = { 1, 0 };
-    setsockopt(phd->Socket, SOL_SOCKET, SO_LINGER,
-               (const char *)&sl, sizeof(sl));
-    closesocket(phd->Socket);
+    shutdown(phd->Socket, SD_SEND);   /* 发 FIN，通知对端我方不再发送 */
+    closesocket(phd->Socket);          /* 内核在后台完成四次挥手 */
     if (phd->read_ion)  io_free(phd->read_ion);
     if (phd->write_ion) io_free(phd->write_ion);
     handle_free(phd);
@@ -353,8 +353,11 @@ DWORD WINAPI ProcessIO(LPVOID lpParam)
                     appbuf_e[ne] = '\0';
                 }
                 if (got_early) {
-                    /* 已有完整请求：发响应后关闭（同时把 server-Finished 一起发出） */
+                    /* 已有完整请求：发响应后关闭（同时把 server-Finished 一起发出）
+                     * SSL_shutdown 将 close_notify 写入 wbio，与响应一同发出，
+                     * 保证客户端能正常完成 TLS 关闭，不会以主动关闭方进入 TIME_WAIT。 */
                     SSL_write(PerHandleData->ssl, g_response, g_response_len);
+                    SSL_shutdown(PerHandleData->ssl);
                     start_async_write(PerHandleData, AFTER_WRITE_CLOSE);
                 } else {
                     /* 无早到请求：发 server-Finished/post-handshake 消息，再等 HTTP GET */
@@ -381,8 +384,13 @@ DWORD WINAPI ProcessIO(LPVOID lpParam)
             continue;
         }
 
-        /* 4. 异步发送 HTTP 响应，发完后关闭连接 */
+        /* 4. 异步发送 HTTP 响应 + TLS close_notify，发完后关闭连接
+         * SSL_shutdown 将 close_notify 追加进 wbio，start_async_write 会把
+         * 响应数据和 close_notify 一次性发出，客户端收到 close_notify 后
+         * 正常关闭 TLS，以被动方关闭 TCP → 服务端进入 TIME_WAIT，
+         * 客户端临时端口立即释放，彻底解决 WinError 10048 端口耗尽问题。 */
         SSL_write(PerHandleData->ssl, g_response, g_response_len);
+        SSL_shutdown(PerHandleData->ssl);
         start_async_write(PerHandleData, AFTER_WRITE_CLOSE);
     }
     return 0;
