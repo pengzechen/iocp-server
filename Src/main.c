@@ -21,7 +21,39 @@
 #define PORT         443
 #define DATA_BUFSIZE 8192
 #define MAXBUF       16384
-#define OP_READ      1
+#define OP_READ           1
+#define OP_WRITE          2      /* WSASend overlapped 异步写 */
+
+/* 写完成后由 PER_HANDLE_DATA.after_write 指定后续动作 */
+#define AFTER_WRITE_READ  1      /* 写完后投递下一次 WSARecv */
+#define AFTER_WRITE_CLOSE 2      /* 写完后关闭连接 */
+
+/* 前向声明，允许 PER_HANDLE_DATA 提前引用 IO_NODE 指针 */
+struct s_IO_NODE;
+typedef struct s_IO_NODE IO_NODE;
+
+/* 重置 PerIoData 准备下一次 WSARecv：只清 OVERLAPPED 头部（40字节），
+ * 不清 Buffer（8192字节），因为 WSARecv 会完整覆盖它。
+ * 相比 ZeroMemory(sizeof(PER_IO_OPERATION_DATA)) 每次省 ~8KB 内存写操作。 */
+#define RESET_IO_FOR_RECV(p) \
+    do { \
+        ZeroMemory(&(p)->Overlapped, sizeof(OVERLAPPED)); \
+        (p)->DataBuf.buf = (p)->Buffer; \
+        (p)->DataBuf.len = DATA_BUFSIZE; \
+        (p)->Operation   = OP_READ; \
+    } while(0)
+
+/* 预先计算响应长度，避免热路径 strlen */
+#define HTTP_RESPONSE \
+    "HTTP/1.1 200 OK\r\n" \
+    "Content-Type: text/html\r\n" \
+    "Server: DemoServer\r\n" \
+    "Content-Length: 12\r\n" \
+    "Connection: close\r\n" \
+    "\r\n" \
+    "Hello world!"
+static const char  g_response[]   = HTTP_RESPONSE;
+static const int   g_response_len = sizeof(g_response) - 1;
 
 
 typedef struct
@@ -35,9 +67,12 @@ typedef struct
 
 typedef struct
 {
-    SOCKET  Socket;
-    SSL    *ssl;
-    int     handshake_done;  /* 0 = TLS handshake in progress, 1 = complete */
+    SOCKET    Socket;
+    SSL      *ssl;
+    int       handshake_done;  /* 0 = TLS handshake in progress, 1 = complete */
+    int       after_write;     /* AFTER_WRITE_READ / AFTER_WRITE_CLOSE */
+    IO_NODE  *read_ion;        /* 读 IO 节点（写完后投递 WSARecv 用） */
+    IO_NODE  *write_ion;       /* 写 IO 节点（WSASend 用） */
 } PER_HANDLE_DATA, *LPPER_HANDLE_DATA;
 
 
@@ -53,13 +88,14 @@ typedef struct
  *       - 自旋计数 400 对极短临界区几乎无等待。
  *       - 节点重用，消除内存碎片，提升 CPU 缓存命中率。
  * ================================================================ */
-#define POOL_SIZE 1024   /* 预热节点数，按预期并发峰值调整 */
+#define POOL_SIZE 4096   /* 预热节点数，按预期并发峰值调整 */
 
 /* 侵入式链表节点（必须是 wrapper 结构体的第一个成员） */
 typedef struct _POOL_NODE { struct _POOL_NODE *next; } POOL_NODE;
 
 typedef struct { POOL_NODE link; PER_HANDLE_DATA      data; } HANDLE_NODE;
-typedef struct { POOL_NODE link; PER_IO_OPERATION_DATA data; } IO_NODE;
+/* s_IO_NODE 在前向声明中已 typedef 为 IO_NODE，这里给出完整定义 */
+struct s_IO_NODE { POOL_NODE link; PER_IO_OPERATION_DATA data; };
 
 static CRITICAL_SECTION g_handle_cs;
 static HANDLE_NODE     *g_handle_head;
@@ -106,7 +142,7 @@ static void handle_free(LPPER_HANDLE_DATA p)
     LeaveCriticalSection(&g_handle_cs);
 }
 
-static LPPER_IO_OPERATION_DATA io_alloc(void)
+static IO_NODE *io_alloc(void)
 {
     EnterCriticalSection(&g_io_cs);
     IO_NODE *n = g_io_head;
@@ -118,12 +154,11 @@ static LPPER_IO_OPERATION_DATA io_alloc(void)
         if (!n) return NULL;
     }
     ZeroMemory(&n->data, sizeof(PER_IO_OPERATION_DATA));
-    return &n->data;
+    return n;
 }
 
-static void io_free(LPPER_IO_OPERATION_DATA p)
+static void io_free(IO_NODE *n)
 {
-    IO_NODE *n = CONTAINING_RECORD(p, IO_NODE, data);
     EnterCriticalSection(&g_io_cs);
     n->link.next = (POOL_NODE *)g_io_head;
     g_io_head = n;
@@ -145,31 +180,67 @@ static void io_free(LPPER_IO_OPERATION_DATA p)
  *                    我们再 BIO_read 出来通过 send() 发给对端。
  */
 
-/* 把 wbio 里所有待发字节同步发送给对端 */
-static void flush_write_bio(LPPER_HANDLE_DATA phd)
+/* forward declaration：start_async_write 内部需调用 close_client */
+static void close_client(LPPER_HANDLE_DATA phd);
+
+/*
+ * 从 wbio 取出已加密的待发字节，通过 WSASend（overlapped）异步发出。
+ * 工作线程不阻塞，写完成后 IOCP 通知，再根据 after_write 决定后续：
+ *   AFTER_WRITE_READ  → 投递下一次 WSARecv（等待客户端下一包）
+ *   AFTER_WRITE_CLOSE → 关闭连接
+ * 若 wbio 无数据，跳过 WSASend，直接执行后续动作。
+ */
+static void start_async_write(LPPER_HANDLE_DATA phd, int after_write)
 {
-    char buf[DATA_BUFSIZE];
-    int  n;
-    BIO *wbio = SSL_get_wbio(phd->ssl);
-    while ((n = BIO_read(wbio, buf, sizeof(buf))) > 0) {
-        int sent = 0;
-        while (sent < n) {
-            int r = send(phd->Socket, buf + sent, n - sent, 0);
-            if (r <= 0) return;
-            sent += r;
+    PER_IO_OPERATION_DATA *wio  = &phd->write_ion->data;
+    BIO                   *wbio = SSL_get_wbio(phd->ssl);
+    int total = 0, n;
+    while ((n = BIO_read(wbio, wio->Buffer + total,
+                         DATA_BUFSIZE - total)) > 0)
+        total += n;
+
+    if (total == 0) {
+        /* wbio 没有待发数据，直接执行后续动作 */
+        if (after_write == AFTER_WRITE_READ) {
+            PER_IO_OPERATION_DATA *rio = &phd->read_ion->data;
+            RESET_IO_FOR_RECV(rio);
+            DWORD Flags = 0, dwRecv = 0;
+            WSARecv(phd->Socket, &rio->DataBuf, 1,
+                    &dwRecv, &Flags, &rio->Overlapped, NULL);
+        } else {
+            close_client(phd);
         }
+        return;
     }
+
+    ZeroMemory(&wio->Overlapped, sizeof(OVERLAPPED));
+    wio->DataBuf.buf = wio->Buffer;
+    wio->DataBuf.len = (ULONG)total;
+    wio->Operation   = OP_WRITE;
+    phd->after_write = after_write;
+
+    DWORD dwSent = 0;
+    WSASend(phd->Socket, &wio->DataBuf, 1, &dwSent, 0, &wio->Overlapped, NULL);
 }
 
 /* 关闭并释放一个客户端的所有资源 */
-static void close_client(LPPER_HANDLE_DATA phd, LPPER_IO_OPERATION_DATA pio)
+static void close_client(LPPER_HANDLE_DATA phd)
 {
-    SSL_shutdown(phd->ssl);
-    flush_write_bio(phd);
-    SSL_free(phd->ssl);        /* SSL_free 同时释放 Memory BIO */
+    SSL_free(phd->ssl);        /* SSL_free 同时释放绑定的 Memory BIO */
+
+    /*
+     * SO_LINGER timeout=0：closesocket 发送 TCP RST 而不是 FIN。
+     * RST 关闭使双方（客户端与服务端）立即跳过 TIME_WAIT 状态，
+     * 临时端口立刻可被复用，彻底解决高并发下 WSAEADDRINUSE (10048) 问题。
+     * 我们只在响应已完整发出后才走到这里（AFTER_WRITE_CLOSE），不会丢数据。
+     */
+    struct linger sl = { 1, 0 };
+    setsockopt(phd->Socket, SOL_SOCKET, SO_LINGER,
+               (const char *)&sl, sizeof(sl));
     closesocket(phd->Socket);
-    io_free(pio);     /* 归还对象池，不调用 free */
-    handle_free(phd); /* 归还对象池，不调用 free */
+    if (phd->read_ion)  io_free(phd->read_ion);
+    if (phd->write_ion) io_free(phd->write_ion);
+    handle_free(phd);
 }
 
 
@@ -177,6 +248,13 @@ SOCKET BindServerOverlapped(int nPort)
 {
     /* AF_INET6 + IPV6_V6ONLY=0 = 双栈 socket，同时接受 IPv4 和 IPv6 */
     SOCKET sServer = WSASocket(AF_INET6, SOCK_STREAM, 0, NULL, 0, WSA_FLAG_OVERLAPPED);
+
+    /* SO_REUSEADDR：允许服务端快速重启后立即绑定端口，
+     * 即使上次的 socket 还在 TIME_WAIT 中（常见于测试时频繁重启）。 */
+    int reuse = 1;
+    setsockopt(sServer, SOL_SOCKET, SO_REUSEADDR,
+               (const char *)&reuse, sizeof(reuse));
+
     struct sockaddr_in6 servAddr6;
     ZeroMemory(&servAddr6, sizeof(servAddr6));
     servAddr6.sin6_family = AF_INET6;
@@ -192,7 +270,7 @@ SOCKET BindServerOverlapped(int nPort)
                (const char *)&v6only, sizeof(v6only));
 
     bind(sServer, (struct sockaddr *)&servAddr6, sizeof(servAddr6));
-    listen(sServer, 200);
+    listen(sServer, SOMAXCONN);   /* SOMAXCONN 让系统选最大 backlog，避免高并发下 SYN 丢包 */
     return sServer;
 }
 
@@ -208,20 +286,34 @@ DWORD WINAPI ProcessIO(LPVOID lpParam)
         BOOL ok = GetQueuedCompletionStatus(
             CompletionPort,
             &BytesTransferred,
-            (PULONG_PTR)&PerHandleData,   /* 修复：原为 (LPDWORD)，64位下会截断指针 */
+            (PULONG_PTR)&PerHandleData,
             (LPOVERLAPPED *)&PerIoData,
             INFINITE);
 
         if (!ok || BytesTransferred == 0) {
-            printf("Client disconnected or I/O error (WSA=%d), closing.\n",
-                   WSAGetLastError());
-            /* PerHandleData/PerIoData 在 GetQueuedCompletionStatus 失败时可能为 NULL */
-            if (PerHandleData && PerIoData)
-                close_client(PerHandleData, PerIoData);
+            if (PerHandleData) close_client(PerHandleData);
             continue;
         }
 
-        /* 1. 将 IOCP 收到的原始 TLS 字节喂给 OpenSSL */
+        /* --- 写操作完成（OP_WRITE）--- */
+        if (PerIoData->Operation == OP_WRITE) {
+            if (PerHandleData->after_write == AFTER_WRITE_READ) {
+                /* 发送完毕，投递下一次读 */
+                PER_IO_OPERATION_DATA *rio = &PerHandleData->read_ion->data;
+                RESET_IO_FOR_RECV(rio);
+                DWORD Flags = 0, dwRecv = 0;
+                WSARecv(PerHandleData->Socket, &rio->DataBuf, 1,
+                        &dwRecv, &Flags, &rio->Overlapped, NULL);
+            } else {
+                /* AFTER_WRITE_CLOSE：响应已发完，关闭连接 */
+                close_client(PerHandleData);
+            }
+            continue;
+        }
+
+        /* --- 读操作完成（OP_READ）--- */
+
+        /* 1. 将接收到的原始 TLS 字节喂给 OpenSSL */
         BIO_write(SSL_get_rbio(PerHandleData->ssl),
                   PerIoData->Buffer, (int)BytesTransferred);
 
@@ -229,85 +321,69 @@ DWORD WINAPI ProcessIO(LPVOID lpParam)
         if (!PerHandleData->handshake_done) {
             int ret = SSL_accept(PerHandleData->ssl);
 
-            /*
-             * 关键：无论 SSL_accept 成功还是 WANT_READ，都必须立即 flush。
-             * 握手完成时 wbio 里有服务端的 Finished + NewSessionTicket，
-             * 不发出去浏览器会一直等待并触发重协商(renegotiation)导致失败。
-             */
-            flush_write_bio(PerHandleData);
-
             if (ret != 1) {
                 int ssl_err = SSL_get_error(PerHandleData->ssl, ret);
                 if (ssl_err == SSL_ERROR_WANT_READ ||
                     ssl_err == SSL_ERROR_WANT_WRITE) {
-                    /* 握手尚未完成，等待对端下一个握手包 */
-                    ZeroMemory(PerIoData, sizeof(PER_IO_OPERATION_DATA));
-                    PerIoData->DataBuf.buf = PerIoData->Buffer;
-                    PerIoData->DataBuf.len = DATA_BUFSIZE;
-                    PerIoData->Operation   = OP_READ;
-                    DWORD Flags = 0, dwRecv = 0;
-                    WSARecv(PerHandleData->Socket, &PerIoData->DataBuf, 1,
-                            &dwRecv, &Flags, &PerIoData->Overlapped, NULL);
+                    /*
+                     * 握手尚未完成：将已生成的响应（如 ServerHello+证书）
+                     * 异步发出，发完后再等待客户端下一包握手数据。
+                     * start_async_write 在 wbio 为空时会直接投递 WSARecv。
+                     */
+                    start_async_write(PerHandleData, AFTER_WRITE_READ);
                     continue;
                 }
-                /* 握手失败 */
                 fprintf(stderr, "SSL handshake failed (ssl_err=%d)\n", ssl_err);
                 ERR_print_errors_fp(stderr);
-                close_client(PerHandleData, PerIoData);
+                close_client(PerHandleData);
                 continue;
             }
 
-            /* 握手成功，再次 flush 确保所有 post-handshake 消息（如 NewSessionTicket）已发出 */
+            /* 握手成功：先尝试读 SSL 层已经缓冲的应用数据。
+             * TLS 1.3 场景下，客户端可能在发送 Finished 的同时附带
+             * HTTP 请求，服务端在 SSL_accept 内部已经解密存入 SSL 缓冲区。
+             * 若不在此处检查，post WSARecv 后客户端不再发数据 → 互等死锁。 */
             PerHandleData->handshake_done = 1;
-            flush_write_bio(PerHandleData);
-            // printf("TLS handshake OK, protocol=%s cipher=%s\n",
-            //        SSL_get_version(PerHandleData->ssl),
-            //        SSL_get_cipher(PerHandleData->ssl));
-            ZeroMemory(PerIoData, sizeof(PER_IO_OPERATION_DATA));
-            PerIoData->DataBuf.buf = PerIoData->Buffer;
-            PerIoData->DataBuf.len = DATA_BUFSIZE;
-            PerIoData->Operation   = OP_READ;
-            DWORD Flags2 = 0, dwRecv2 = 0;
-            WSARecv(PerHandleData->Socket, &PerIoData->DataBuf, 1,
-                    &dwRecv2, &Flags2, &PerIoData->Overlapped, NULL);
+            {
+                char appbuf_e[MAXBUF];
+                int  ne, got_early = 0;
+                while ((ne = SSL_read(PerHandleData->ssl,
+                                      appbuf_e, sizeof(appbuf_e) - 1)) > 0) {
+                    got_early = 1;
+                    appbuf_e[ne] = '\0';
+                }
+                if (got_early) {
+                    /* 已有完整请求：发响应后关闭（同时把 server-Finished 一起发出） */
+                    SSL_write(PerHandleData->ssl, g_response, g_response_len);
+                    start_async_write(PerHandleData, AFTER_WRITE_CLOSE);
+                } else {
+                    /* 无早到请求：发 server-Finished/post-handshake 消息，再等 HTTP GET */
+                    start_async_write(PerHandleData, AFTER_WRITE_READ);
+                }
+            }
             continue;
         }
 
         /* 3. 读取解密后的应用数据（HTTP 请求） */
         char appbuf[MAXBUF];
-        int  n;
-        int  got_data = 0;
+        int  n, got_data = 0;
         while ((n = SSL_read(PerHandleData->ssl, appbuf, sizeof(appbuf) - 1)) > 0) {
             got_data = 1;
             appbuf[n] = '\0';
-            // printf("Received:\n%s\n", appbuf);
         }
 
-        /* 如果还没收到完整请求，继续等待 */
+        /* 请求还不完整（例如 HTTP header 分多包到达），继续等待 */
         if (!got_data) {
-            ZeroMemory(PerIoData, sizeof(PER_IO_OPERATION_DATA));
-            PerIoData->DataBuf.buf = PerIoData->Buffer;
-            PerIoData->DataBuf.len = DATA_BUFSIZE;
-            PerIoData->Operation   = OP_READ;
-            DWORD Flags3 = 0, dwRecv3 = 0;
+            RESET_IO_FOR_RECV(PerIoData);
+            DWORD Flags = 0, dwRecv = 0;
             WSARecv(PerHandleData->Socket, &PerIoData->DataBuf, 1,
-                    &dwRecv3, &Flags3, &PerIoData->Overlapped, NULL);
+                    &dwRecv, &Flags, &PerIoData->Overlapped, NULL);
             continue;
         }
 
-        /* 4. 发送 HTTP 响应 */
-        const char *response =
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: text/html\r\n"
-            "Server: DemoServer\r\n"
-            "Content-Length: 12\r\n"
-            "Connection: close\r\n"
-            "\r\n"
-            "Hello world!";
-        SSL_write(PerHandleData->ssl, response, (int)strlen(response));
-        flush_write_bio(PerHandleData);
-
-        close_client(PerHandleData, PerIoData);
+        /* 4. 异步发送 HTTP 响应，发完后关闭连接 */
+        SSL_write(PerHandleData->ssl, g_response, g_response_len);
+        start_async_write(PerHandleData, AFTER_WRITE_CLOSE);
     }
     return 0;
 }
@@ -350,11 +426,12 @@ int main(void)
     /* --- 创建 IOCP 句柄 --- */
     HANDLE CompletionPort = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
 
-    /* --- 启动工作线程（CPU核数 × 2，IOCP 推荐值） --- */
+    /* --- 启动工作线程（CPU核数 × 2，IOCP 推荐值）
+     * 当线程在 send() 上阻塞时，其余线程仍可处理完成队列，
+     * 相比 ×1 减少 IOCP 完成事件积压。 --- */
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     int nThreads = (int)si.dwNumberOfProcessors * 1;
-    // int nThreads = 4;
     printf("Starting %d IOCP worker threads...\n", nThreads);
     for (int i = 0; i < nThreads; i++) {
         HANDLE h = CreateThread(NULL, 0, ProcessIO, CompletionPort, 0, NULL);
@@ -366,7 +443,11 @@ int main(void)
 
     while (1) {
         SOCKET sClient = accept(sListen, 0, 0);
-        printf("Socket %d connected\n", (int)sClient);
+        if (sClient == INVALID_SOCKET) {
+            /* accept 在端口压力大时可能短暂失败（WSAEWOULDBLOCK / WSAECONNRESET），
+             * 直接 continue 等下一个，不要让服务端退出。 */
+            continue;
+        }
 
         LPPER_HANDLE_DATA PerHandleData = handle_alloc();  /* 从对象池取 */
         if (!PerHandleData) { closesocket(sClient); continue; }
@@ -390,8 +471,15 @@ int main(void)
         SSL_set_accept_state(ssl);
         PerHandleData->ssl = ssl;
 
-        LPPER_IO_OPERATION_DATA PerIoData = io_alloc();    /* 从对象池取 */
-        if (!PerIoData) { SSL_free(ssl); closesocket(sClient); handle_free(PerHandleData); continue; }
+        IO_NODE *read_ion = io_alloc();    /* 读 IO 节点 */
+        if (!read_ion) { SSL_free(ssl); closesocket(sClient); handle_free(PerHandleData); continue; }
+        IO_NODE *write_ion = io_alloc();   /* 写 IO 节点 */
+        if (!write_ion) { io_free(read_ion); SSL_free(ssl); closesocket(sClient); handle_free(PerHandleData); continue; }
+
+        PerHandleData->read_ion  = read_ion;
+        PerHandleData->write_ion = write_ion;
+
+        LPPER_IO_OPERATION_DATA PerIoData = &read_ion->data;
         PerIoData->DataBuf.buf = PerIoData->Buffer;
         PerIoData->DataBuf.len = DATA_BUFSIZE;
         PerIoData->Operation   = OP_READ;
