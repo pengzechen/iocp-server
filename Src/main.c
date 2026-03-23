@@ -41,6 +41,96 @@ typedef struct
 } PER_HANDLE_DATA, *LPPER_HANDLE_DATA;
 
 
+/* ================================================================
+ * 对象池（自旋临界区 + 侵入式单链表，O(1) 分配/归还）
+ *
+ * 原理：
+ *   - 启动时预分配 POOL_SIZE 个节点，挂入侵入式链表。
+ *   - alloc = 链表头弹出（O(1)），池耗尽时自动 malloc 扩容。
+ *   - free  = 链表头压入（O(1)），节点不释放只归还池。
+ *   - 相比 CRT heap：
+ *       - 每个池独立锁，消除全局堆锁竞争。
+ *       - 自旋计数 400 对极短临界区几乎无等待。
+ *       - 节点重用，消除内存碎片，提升 CPU 缓存命中率。
+ * ================================================================ */
+#define POOL_SIZE 1024   /* 预热节点数，按预期并发峰值调整 */
+
+/* 侵入式链表节点（必须是 wrapper 结构体的第一个成员） */
+typedef struct _POOL_NODE { struct _POOL_NODE *next; } POOL_NODE;
+
+typedef struct { POOL_NODE link; PER_HANDLE_DATA      data; } HANDLE_NODE;
+typedef struct { POOL_NODE link; PER_IO_OPERATION_DATA data; } IO_NODE;
+
+static CRITICAL_SECTION g_handle_cs;
+static HANDLE_NODE     *g_handle_head;
+static CRITICAL_SECTION g_io_cs;
+static IO_NODE         *g_io_head;
+
+static void pool_init(void)
+{
+    /* SpinCount=400：短临界区先自旋，避免线程切换开销 */
+    InitializeCriticalSectionAndSpinCount(&g_handle_cs, 400);
+    InitializeCriticalSectionAndSpinCount(&g_io_cs,     400);
+    for (int i = 0; i < POOL_SIZE; i++) {
+        HANDLE_NODE *hn  = (HANDLE_NODE *)malloc(sizeof(HANDLE_NODE));
+        if (hn)  { hn->link.next  = (POOL_NODE *)g_handle_head; g_handle_head = hn; }
+        IO_NODE   *ion = (IO_NODE   *)malloc(sizeof(IO_NODE));
+        if (ion) { ion->link.next = (POOL_NODE *)g_io_head;     g_io_head    = ion; }
+    }
+    printf("Pool initialized: %d HANDLE + %d IO nodes (%.1f KB)\n",
+           POOL_SIZE, POOL_SIZE,
+           (double)(POOL_SIZE * (sizeof(HANDLE_NODE) + sizeof(IO_NODE))) / 1024.0);
+}
+
+static LPPER_HANDLE_DATA handle_alloc(void)
+{
+    EnterCriticalSection(&g_handle_cs);
+    HANDLE_NODE *n = g_handle_head;
+    if (n) g_handle_head = (HANDLE_NODE *)n->link.next;
+    LeaveCriticalSection(&g_handle_cs);
+
+    if (!n) {  /* 池耗尽，按需扩容，下次归还时自动入池 */
+        n = (HANDLE_NODE *)malloc(sizeof(HANDLE_NODE));
+        if (!n) return NULL;
+    }
+    ZeroMemory(&n->data, sizeof(PER_HANDLE_DATA));
+    return &n->data;
+}
+
+static void handle_free(LPPER_HANDLE_DATA p)
+{
+    HANDLE_NODE *n = CONTAINING_RECORD(p, HANDLE_NODE, data);
+    EnterCriticalSection(&g_handle_cs);
+    n->link.next = (POOL_NODE *)g_handle_head;
+    g_handle_head = n;
+    LeaveCriticalSection(&g_handle_cs);
+}
+
+static LPPER_IO_OPERATION_DATA io_alloc(void)
+{
+    EnterCriticalSection(&g_io_cs);
+    IO_NODE *n = g_io_head;
+    if (n) g_io_head = (IO_NODE *)n->link.next;
+    LeaveCriticalSection(&g_io_cs);
+
+    if (!n) {
+        n = (IO_NODE *)malloc(sizeof(IO_NODE));
+        if (!n) return NULL;
+    }
+    ZeroMemory(&n->data, sizeof(PER_IO_OPERATION_DATA));
+    return &n->data;
+}
+
+static void io_free(LPPER_IO_OPERATION_DATA p)
+{
+    IO_NODE *n = CONTAINING_RECORD(p, IO_NODE, data);
+    EnterCriticalSection(&g_io_cs);
+    n->link.next = (POOL_NODE *)g_io_head;
+    g_io_head = n;
+    LeaveCriticalSection(&g_io_cs);
+}
+
+
 /*
  * IOCP + SSL 正确架构说明
  * -------------------------
@@ -78,8 +168,8 @@ static void close_client(LPPER_HANDLE_DATA phd, LPPER_IO_OPERATION_DATA pio)
     flush_write_bio(phd);
     SSL_free(phd->ssl);        /* SSL_free 同时释放 Memory BIO */
     closesocket(phd->Socket);
-    free(pio);
-    free(phd);
+    io_free(pio);     /* 归还对象池，不调用 free */
+    handle_free(phd); /* 归还对象池，不调用 free */
 }
 
 
@@ -254,6 +344,9 @@ int main(void)
     WSADATA wsd;
     WSAStartup(MAKEWORD(2, 2), &wsd);
 
+    /* --- 初始化对象池（在创建线程之前，确保池已就绪） --- */
+    pool_init();
+
     /* --- 创建 IOCP 句柄 --- */
     HANDLE CompletionPort = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
 
@@ -275,8 +368,8 @@ int main(void)
         SOCKET sClient = accept(sListen, 0, 0);
         printf("Socket %d connected\n", (int)sClient);
 
-        LPPER_HANDLE_DATA PerHandleData =
-            (LPPER_HANDLE_DATA)calloc(1, sizeof(PER_HANDLE_DATA));
+        LPPER_HANDLE_DATA PerHandleData = handle_alloc();  /* 从对象池取 */
+        if (!PerHandleData) { closesocket(sClient); continue; }
         PerHandleData->Socket         = sClient;
         PerHandleData->handshake_done = 0;
 
@@ -297,8 +390,8 @@ int main(void)
         SSL_set_accept_state(ssl);
         PerHandleData->ssl = ssl;
 
-        LPPER_IO_OPERATION_DATA PerIoData =
-            (LPPER_IO_OPERATION_DATA)calloc(1, sizeof(PER_IO_OPERATION_DATA));
+        LPPER_IO_OPERATION_DATA PerIoData = io_alloc();    /* 从对象池取 */
+        if (!PerIoData) { SSL_free(ssl); closesocket(sClient); handle_free(PerHandleData); continue; }
         PerIoData->DataBuf.buf = PerIoData->Buffer;
         PerIoData->DataBuf.len = DATA_BUFSIZE;
         PerIoData->Operation   = OP_READ;
