@@ -6,6 +6,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "mod/log.h"
+#include "mod/request.h"
+#include "mod/response.h"
+#include "mod/router.h"
+#include "mod/ws.h"
+#include "mod/static_file.h"
+#include "mod/middleware.h"
+#include "views/views.h"
+
 /* MinGW 9.2 的 ws2tcpip.h 缺少此宏，Windows SDK 固定值为 27 */
 #ifndef IPV6_V6ONLY
 #define IPV6_V6ONLY 27
@@ -21,6 +30,7 @@
 /* 写完成后由 PER_HANDLE_DATA.after_write 指定后续动作 */
 #define AFTER_WRITE_READ  1      /* 写完后投递下一次 WSARecv */
 #define AFTER_WRITE_CLOSE 2      /* 写完后关闭连接 */
+#define AFTER_WRITE_CONTINUE 3   /* 继续发送下一块数据（多块/文件流） */
 
 /* 前向声明，允许 PER_HANDLE_DATA 提前引用 IO_NODE 指针 */
 struct s_IO_NODE;
@@ -36,17 +46,7 @@ typedef struct s_IO_NODE IO_NODE;
         (p)->Operation   = OP_READ; \
     } while(0)
 
-/* 预先计算响应长度，避免热路径 strlen */
-#define HTTP_RESPONSE \
-    "HTTP/1.1 200 OK\r\n" \
-    "Content-Type: text/html\r\n" \
-    "Server: DemoServer\r\n" \
-    "Content-Length: 12\r\n" \
-    "Connection: close\r\n" \
-    "\r\n" \
-    "Hello world!"
-static const char  g_response[]   = HTTP_RESPONSE;
-static const int   g_response_len = sizeof(g_response) - 1;
+
 
 
 typedef struct
@@ -60,10 +60,18 @@ typedef struct
 
 typedef struct
 {
-    SOCKET    Socket;
-    int       after_write;     /* AFTER_WRITE_READ / AFTER_WRITE_CLOSE */
-    IO_NODE  *read_ion;        /* 读 IO 节点 */
-    IO_NODE  *write_ion;       /* 写 IO 节点（WSASend 用） */
+    SOCKET        Socket;
+    int           after_write;     /* AFTER_WRITE_READ / AFTER_WRITE_CLOSE / AFTER_WRITE_CONTINUE */
+    IO_NODE      *read_ion;        /* 读 IO 节点 */
+    IO_NODE      *write_ion;       /* 写 IO 节点（WSASend 用） */
+    int           is_websocket;    /* 0=HTTP, 1=WebSocket */
+    ws_handler_fn ws_handler;      /* WebSocket 消息回调 */
+    /* 多块发送状态（静态文件 / 大响应） */
+    char         *send_buf;        /* 待发缓冲区（malloc），NULL = 未使用 */
+    int           send_total;      /* send_buf 总字节数 */
+    int           send_offset;     /* 已发字节数 */
+    HANDLE        hFile;           /* 大文件句柄，INVALID_HANDLE_VALUE = 未使用 */
+    DWORD         file_remaining;  /* 文件剩余字节数 */
 } PER_HANDLE_DATA, *LPPER_HANDLE_DATA;
 
 
@@ -110,6 +118,7 @@ static LPPER_HANDLE_DATA handle_alloc(void)
         if (!n) return NULL;
     }
     ZeroMemory(&n->data, sizeof(PER_HANDLE_DATA));
+    n->data.hFile = INVALID_HANDLE_VALUE;
     return &n->data;
 }
 
@@ -188,19 +197,53 @@ static void start_async_write(LPPER_HANDLE_DATA phd, int after_write,
     WSASend(phd->Socket, &wio->DataBuf, 1, &dwSent, 0, &wio->Overlapped, NULL);
 }
 
+
+/*
+ * 多块发送：支持任意大小的数据缓冲区，以及可选的文件体。
+ *
+ * 小文件：buf = HTTP头+文件体（完整响应），hFile = INVALID_HANDLE_VALUE
+ * 大文件：buf = HTTP头，hFile = 打开的文件句柄，file_remaining = 文件大小
+ *
+ * 取得 buf 的所有权，发送完毕后自动 free。
+ * hFile 发送完毕后自动 CloseHandle。
+ */
+static void start_chunked_send(LPPER_HANDLE_DATA phd,
+                                char *buf, int total,
+                                HANDLE hFile, DWORD file_remaining)
+{
+    phd->send_buf       = buf;
+    phd->send_total     = total;
+    phd->send_offset    = 0;
+    phd->hFile          = hFile;
+    phd->file_remaining = file_remaining;
+
+    /* 发送第一块 */
+    PER_IO_OPERATION_DATA *wio = &phd->write_ion->data;
+    int chunk = (total < DATA_BUFSIZE) ? total : DATA_BUFSIZE;
+    memcpy(wio->Buffer, buf, chunk);
+    phd->send_offset = chunk;
+
+    ZeroMemory(&wio->Overlapped, sizeof(OVERLAPPED));
+    wio->DataBuf.buf = wio->Buffer;
+    wio->DataBuf.len = (ULONG)chunk;
+    wio->Operation   = OP_WRITE;
+    phd->after_write = AFTER_WRITE_CONTINUE;
+
+    DWORD dwSent = 0;
+    WSASend(phd->Socket, &wio->DataBuf, 1, &dwSent, 0, &wio->Overlapped, NULL);
+}
+
 static void close_client(LPPER_HANDLE_DATA phd)
 {
-    /*
-     * 服务端主动发 FIN（正常 TCP 四次挥手），不使用 SO_LINGER=0 RST。
-     * 好处双重：
-     *   1. FIN 在内核将发送缓冲区数据全部送达后才发出，客户端能读到完整响应，
-     *      避免 WSAECONNRESET (10054)。
-     *   2. 服务端是主动关闭方 → 服务端 socket 进入 TIME_WAIT，
-     *      客户端是被动关闭方 → 客户端临时端口立即释放，
-     *      不会出现 WSAEADDRINUSE (10048) 临时端口耗尽问题。
-     */
-    shutdown(phd->Socket, SD_SEND);   /* 发 FIN，通知对端我方不再发送 */
-    closesocket(phd->Socket);          /* 内核在后台完成四次挥手 */
+    /* 清理多块发送 / 文件流资源 */
+    if (phd->send_buf)  { free(phd->send_buf); phd->send_buf = NULL; }
+    if (phd->hFile != INVALID_HANDLE_VALUE) {
+        CloseHandle(phd->hFile);
+        phd->hFile = INVALID_HANDLE_VALUE;
+    }
+
+    shutdown(phd->Socket, SD_SEND);
+    closesocket(phd->Socket);
     if (phd->read_ion)  io_free(phd->read_ion);
     if (phd->write_ion) io_free(phd->write_ion);
     handle_free(phd);
@@ -260,6 +303,65 @@ DWORD WINAPI ProcessIO(LPVOID lpParam)
                 DWORD Flags = 0, dwRecv = 0;
                 WSARecv(PerHandleData->Socket, &rio->DataBuf, 1,
                         &dwRecv, &Flags, &rio->Overlapped, NULL);
+            } else if (PerHandleData->after_write == AFTER_WRITE_CONTINUE) {
+                /* ---- 多块发送/文件流 ---- */
+                PER_IO_OPERATION_DATA *wio = &PerHandleData->write_ion->data;
+
+                /* 阶段1：send_buf 中还有剩余数据 */
+                if (PerHandleData->send_offset < PerHandleData->send_total) {
+                    int remain = PerHandleData->send_total - PerHandleData->send_offset;
+                    int chunk  = (remain < DATA_BUFSIZE) ? remain : DATA_BUFSIZE;
+                    memcpy(wio->Buffer,
+                           PerHandleData->send_buf + PerHandleData->send_offset,
+                           chunk);
+                    PerHandleData->send_offset += chunk;
+
+                    ZeroMemory(&wio->Overlapped, sizeof(OVERLAPPED));
+                    wio->DataBuf.buf = wio->Buffer;
+                    wio->DataBuf.len = (ULONG)chunk;
+                    wio->Operation   = OP_WRITE;
+                    /* after_write 保持 AFTER_WRITE_CONTINUE */
+                    DWORD dwSent = 0;
+                    WSASend(PerHandleData->Socket, &wio->DataBuf, 1,
+                            &dwSent, 0, &wio->Overlapped, NULL);
+                }
+                /* 阶段2：从文件读取下一块 */
+                else if (PerHandleData->hFile != INVALID_HANDLE_VALUE
+                         && PerHandleData->file_remaining > 0) {
+                    DWORD to_read = (PerHandleData->file_remaining < DATA_BUFSIZE)
+                                    ? PerHandleData->file_remaining
+                                    : DATA_BUFSIZE;
+                    DWORD bytesRead = 0;
+                    ReadFile(PerHandleData->hFile, wio->Buffer,
+                             to_read, &bytesRead, NULL);
+
+                    if (bytesRead > 0) {
+                        PerHandleData->file_remaining -= bytesRead;
+
+                        ZeroMemory(&wio->Overlapped, sizeof(OVERLAPPED));
+                        wio->DataBuf.buf = wio->Buffer;
+                        wio->DataBuf.len = (ULONG)bytesRead;
+                        wio->Operation   = OP_WRITE;
+                        DWORD dwSent = 0;
+                        WSASend(PerHandleData->Socket, &wio->DataBuf, 1,
+                                &dwSent, 0, &wio->Overlapped, NULL);
+                    } else {
+                        /* 读取失败，关闭 */
+                        close_client(PerHandleData);
+                    }
+                }
+                /* 阶段3：全部发送完毕 */
+                else {
+                    if (PerHandleData->send_buf) {
+                        free(PerHandleData->send_buf);
+                        PerHandleData->send_buf = NULL;
+                    }
+                    if (PerHandleData->hFile != INVALID_HANDLE_VALUE) {
+                        CloseHandle(PerHandleData->hFile);
+                        PerHandleData->hFile = INVALID_HANDLE_VALUE;
+                    }
+                    close_client(PerHandleData);
+                }
             } else {
                 close_client(PerHandleData);
             }
@@ -267,9 +369,71 @@ DWORD WINAPI ProcessIO(LPVOID lpParam)
         }
 
         /* --- 读操作完成（OP_READ）--- */
+        PerIoData->Buffer[BytesTransferred] = '\0';
+
+        /* ==== WebSocket 连接：帧解析路径 ==== */
+        if (PerHandleData->is_websocket) {
+            ws_frame_t frame;
+            int rc = ws_parse_frame((unsigned char *)PerIoData->Buffer,
+                                    BytesTransferred, &frame);
+            if (rc != 0) {
+                close_client(PerHandleData);
+                continue;
+            }
+
+            if (frame.opcode == WS_OP_CLOSE) {
+                ws_buf_t cf = ws_build_close();
+                start_async_write(PerHandleData, AFTER_WRITE_CLOSE,
+                                  cf.data, (int)cf.size);
+                free(cf.data);
+                free(frame.payload);
+                continue;
+            }
+
+            if (frame.opcode == WS_OP_PING) {
+                ws_buf_t pong = ws_build_pong(frame.payload, frame.payload_len);
+                start_async_write(PerHandleData, AFTER_WRITE_READ,
+                                  pong.data, (int)pong.size);
+                free(pong.data);
+                free(frame.payload);
+                continue;
+            }
+
+            /* 文本/二进制消息 → 调用用户回调 */
+            if (PerHandleData->ws_handler && frame.payload) {
+                char *reply = NULL;
+                size_t reply_len = 0;
+                PerHandleData->ws_handler(
+                    (const char *)frame.payload, frame.payload_len,
+                    &reply, &reply_len);
+
+                if (reply && reply_len > 0) {
+                    ws_buf_t tf = ws_build_text(reply, reply_len);
+                    start_async_write(PerHandleData, AFTER_WRITE_READ,
+                                      tf.data, (int)tf.size);
+                    free(tf.data);
+                } else {
+                    /* 无回复，继续读 */
+                    RESET_IO_FOR_RECV(PerIoData);
+                    DWORD Flags2 = 0, dwRecv2 = 0;
+                    WSARecv(PerHandleData->Socket, &PerIoData->DataBuf, 1,
+                            &dwRecv2, &Flags2, &PerIoData->Overlapped, NULL);
+                }
+                free(reply);
+            } else {
+                /* 无回调或无 payload，继续读 */
+                RESET_IO_FOR_RECV(PerIoData);
+                DWORD Flags2 = 0, dwRecv2 = 0;
+                WSARecv(PerHandleData->Socket, &PerIoData->DataBuf, 1,
+                        &dwRecv2, &Flags2, &PerIoData->Overlapped, NULL);
+            }
+            free(frame.payload);
+            continue;
+        }
+
+        /* ==== HTTP 请求路径 ==== */
 
         /* 判断是否收到完整的 HTTP 请求（含 \r\n\r\n） */
-        PerIoData->Buffer[BytesTransferred] = '\0';
         if (!strstr(PerIoData->Buffer, "\r\n\r\n")) {
             /* 请求还不完整，继续等待 */
             RESET_IO_FOR_RECV(PerIoData);
@@ -279,9 +443,92 @@ DWORD WINAPI ProcessIO(LPVOID lpParam)
             continue;
         }
 
-        /* 发送 HTTP 响应，发完后关闭连接 */
-        start_async_write(PerHandleData, AFTER_WRITE_CLOSE,
-                          g_response, g_response_len);
+        /* 解析 HTTP 请求 */
+        request_t req;
+        req_parse_init(&req);
+        req_parse_http(&req, PerIoData->Buffer);
+
+        log_info(__FILE__, __LINE__, "%s %s", req.method, req.path);
+
+        /* ==== WebSocket 升级检测 ==== */
+        if (ws_is_upgrade(&req)) {
+            ws_handler_fn handler = ws_route_find(req.path);
+            if (handler) {
+                char ws_key[128] = {0};
+                req_get_ws_key(&req, ws_key);
+                res_buf_t accept = ws_build_accept(ws_key);
+
+                PerHandleData->is_websocket = 1;
+                PerHandleData->ws_handler   = handler;
+
+                /* 发送 101，写完后投递下一次 WSARecv（长连接） */
+                start_async_write(PerHandleData, AFTER_WRITE_READ,
+                                  accept.data, (int)accept.size);
+                free(accept.data);
+                req_free(&req);
+                continue;
+            }
+        }
+
+        /* ==== before 中间件 ==== */
+        {
+            res_buf_t mw_out = {0};
+            if (mw_run_before(&req, &mw_out)) {
+                start_async_write(PerHandleData, AFTER_WRITE_CLOSE,
+                                  mw_out.data, (int)mw_out.size);
+                free(mw_out.data);
+                req_free(&req);
+                continue;
+            }
+        }
+
+        /* ==== 路由分发（优先匹配注册的 view） ==== */
+        view_fn fn = router_find(req.path);
+        if (fn) {
+            res_buf_t buf = fn(&req);
+            mw_run_after(&req, &buf);
+            start_async_write(PerHandleData, AFTER_WRITE_CLOSE,
+                              buf.data, (int)buf.size);
+            free(buf.data);
+            req_free(&req);
+            continue;
+        }
+
+        /* ==== 静态文件服务 ==== */
+        sf_result_t fr = sf_serve(req.path);
+        if (fr.found) {
+            if (fr.is_large) {
+                /* 大文件：header 交给 chunked_send，hFile 流式读取 */
+                start_chunked_send(PerHandleData,
+                                   fr.header, fr.header_len,
+                                   fr.hFile, fr.file_size);
+                /* header 和 hFile 的所有权已转移，不要再 free */
+            } else {
+                /* 小文件：合并 header+body 为一个缓冲区 */
+                int total = fr.header_len + fr.body_len;
+                char *combined = (char *)malloc(total);
+                if (combined) {
+                    memcpy(combined, fr.header, fr.header_len);
+                    memcpy(combined + fr.header_len, fr.body, fr.body_len);
+                    start_chunked_send(PerHandleData,
+                                       combined, total,
+                                       INVALID_HANDLE_VALUE, 0);
+                }
+                free(fr.header);
+                free(fr.body);
+            }
+            req_free(&req);
+            continue;
+        }
+
+        /* ==== 404 ==== */
+        {
+            res_buf_t buf = res_build_404();
+            start_async_write(PerHandleData, AFTER_WRITE_CLOSE,
+                              buf.data, (int)buf.size);
+            free(buf.data);
+        }
+        req_free(&req);
     }
     return 0;
 }
@@ -293,6 +540,13 @@ int main(void)
     WSAStartup(MAKEWORD(2, 2), &wsd);
 
     pool_init();
+    log_init();
+    session_init();
+    router_init();
+    mw_init();
+    ws_route_init();
+    sf_init("./www", 10);    /* 静态文件根目录，每 10 秒扫描 */
+    views_register();
 
     HANDLE CompletionPort = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
 
