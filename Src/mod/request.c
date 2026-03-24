@@ -45,7 +45,7 @@ void req_parse_multi_part (request_t *request, char *boundary )
 	
 	 // 临时记录字符串 
 	char temp[1024] = {'\0'};
-	int i;
+	int i = 0;   /* BUG FIX: 必须初始化为 0 */
 	
 	// 记录multidata  
 	int k = 0 ;
@@ -57,7 +57,7 @@ void req_parse_multi_part (request_t *request, char *boundary )
 	
 	int boundary_len;
 	boundary_len = strlen(boundary);
-	char b[64];
+	char b[128];   /* BUG FIX: RFC 2046 boundary 最长 70 字节，扩大到 128 */
 
 	
 	while(1){
@@ -65,6 +65,11 @@ void req_parse_multi_part (request_t *request, char *boundary )
 			
 			case 10:
 				if(*p == '-' && *(p+1) == '-'){
+					/* BUG FIX: 超出 part 数量上限时终止解析 */
+					if(mul_num + 1 >= MULTI_PART_MAX_NUM) {
+						state = 1;
+						break;
+					}
 					state = 11;
 					mul_num++;
 				}
@@ -87,14 +92,14 @@ void req_parse_multi_part (request_t *request, char *boundary )
 				break;
 			case 20:
 				if(*p == '\n'){
-
 					write = 0;
 				}else{
 					write = 1;
 				}
 				if(*p == ':'){
-					strcpy(request->multi[mul_num]->dis.key, temp);
-					// puts(temp);
+					/* BUG FIX: dis.key[32]，防溢出 */
+					strncpy(request->multi[mul_num]->dis.key, temp, 31);
+					request->multi[mul_num]->dis.key[31] = '\0';
 					write = 0;
 					state = 21;
 				}
@@ -106,7 +111,9 @@ void req_parse_multi_part (request_t *request, char *boundary )
 					write = 1; 
 				}
 				if(*p == ';'){
-					strcpy(request->multi[mul_num]->dis.data, temp);
+					/* BUG FIX: dis.data[64]，防溢出 */
+					strncpy(request->multi[mul_num]->dis.data, temp, 63);
+					request->multi[mul_num]->dis.data[63] = '\0';
 					write = 0;
 					state = 22;
 				}
@@ -137,12 +144,14 @@ void req_parse_multi_part (request_t *request, char *boundary )
 			case 23:
 				write = 1;
 				if(*p == '"'){
+					 /* BUG FIX: name.data[64] / filename.data[64]，防溢出 */
 					 if(name_or_filename == 1){
-						strcpy(request->multi[mul_num]->name.data, temp);
+						strncpy(request->multi[mul_num]->name.data, temp, 63);
+						request->multi[mul_num]->name.data[63] = '\0';
 					}else if(name_or_filename == 2){
-						strcpy(request->multi[mul_num]->filename.data, temp);
+						strncpy(request->multi[mul_num]->filename.data, temp, 63);
+						request->multi[mul_num]->filename.data[63] = '\0';
 					}
-					// puts(temp);
 					write = 0;
 					state = 24;
 				}
@@ -167,8 +176,11 @@ void req_parse_multi_part (request_t *request, char *boundary )
 			case 28:
 				write = 2;
 				if(*p == '\r' && *(p+1) == '\n'){
-					memset(b, 0, 64);
-					memcpy(b, p+4, boundary_len);
+					/* BUG FIX: boundary_len 可能超过 b[128]，安全截断 */
+					int safe_len = (boundary_len < 127) ? boundary_len : 127;
+					memset(b, 0, sizeof(b));
+					memcpy(b, p+4, safe_len);
+					b[safe_len] = '\0';
 					if(strcmp(boundary, b) == 0){
 						write = 3;
 						state = 10;
@@ -189,11 +201,17 @@ void req_parse_multi_part (request_t *request, char *boundary )
 		}
 
 		if(write == 2){
-			request->multi[mul_num]->data[k] = *p;
-			k++;
+			/* BUG FIX: 防止 k 超过 data 缓冲区大小 */
+			if(k < MULTI_PART_MAX - 1) {
+				request->multi[mul_num]->data[k] = *p;
+				k++;
+			}
 		}else if(write == 1){
-			temp[i] = *p;
-			i++;
+			/* BUG FIX: 防止 i 超过 temp[1024] */
+			if(i < (int)(sizeof(temp) - 1)) {
+				temp[i] = *p;
+				i++;
+			}
 		}else if(write == 3){
 			request->multi[mul_num]->length = k;
 			k = 0;
@@ -277,7 +295,8 @@ void req_parse_http(request_t *request, char *data )
 				if( *p == ' ') {
 					write = 0;
 					state = PARSE_PATH_START;
-					strcpy(request->method, temp);
+					strncpy(request->method, temp, HTTP_METHOD_MAX - 1);
+					request->method[HTTP_METHOD_MAX - 1] = '\0';
 					//printf("%s\n", temp);
 				}
 				break;
@@ -295,13 +314,15 @@ void req_parse_http(request_t *request, char *data )
 				if( *p == '?'){
 					write = 0;
 					state = PARSE_QUERY_START;
-					strcpy(request->path, temp);
+					strncpy(request->path, temp, HTTP_URI_MAX - 1);
+					request->path[HTTP_URI_MAX - 1] = '\0';
 					//printf("%s\n", temp);
 				}
 				if( *p == ' '){
 					write = 0;
 					state = PARSE_PV_START;
-					strcpy(request->path, temp);
+					strncpy(request->path, temp, HTTP_URI_MAX - 1);
+					request->path[HTTP_URI_MAX - 1] = '\0';
 					//printf("%s\n", temp);
 				}
 				break;
@@ -309,16 +330,21 @@ void req_parse_http(request_t *request, char *data )
 			//处理 query 
 			case PARSE_QUERY_START:    //上一个字符遇到 ？
 				write = 1;
-				int flag = 1;
 				if( *p == '=' ){
+					/* key=value 形式：保存 key，进入读 value */
 					write = 0;
 					pending_qkey = (char*) malloc(strlen(temp) + 1);
 					strcpy(pending_qkey, temp);
 					state = PARSE_QUERY_TEMP;
-					flag = 0;
-				}
-				if(*(p+1) == ' ' && flag){
-					state = PARSE_INVALID;				// 下一个字符出现空格 但还没出现"="  不合法
+				} else if( *p == ' ' ){
+					/* query 结束且没有 '='（如 ?-i3a2kk 或 ?v）
+					 * 跳过该 key，进入协议版本解析 */
+					write = 0;
+					if (pending_qkey) { free(pending_qkey); pending_qkey = NULL; }
+					state = PARSE_PV_START;
+				} else if( *p == '&' ){
+					/* ?key& 无 value：跳过该 key，继续解析下一个 query param */
+					write = 0;
 				}
 				break;
 			case PARSE_QUERY_TEMP:
@@ -368,9 +394,7 @@ void req_parse_http(request_t *request, char *data )
 				state = PARSE_PARAM1;
 				break;
 			case PARSE_PARAM1:
-				if(*p >= 'A'&& *p<='Z'){
-					write = 1;
-				}
+				write = 1;   /* 大小写均收集，修复小写开头的 header 名被丢弃的问题 */
 				if(*p == ':'){
 					write = 0;
 					pending_pkey = (char*) malloc(strlen(temp) + 1);
@@ -378,6 +402,7 @@ void req_parse_http(request_t *request, char *data )
 					state = PARSE_PARAM2;
 				}
 				if(*p == '\r' && *(p+1) == '\n'){		// 进入 body 
+					write = 0;   /* 必须清 write，防止 \r 被写入 temp */
 					state = PARSE_BODY_START;
 				}
 				break;
@@ -440,11 +465,13 @@ void req_parse_http(request_t *request, char *data )
 		}
 		
 		if (write) {
-			temp[i] = *p;
-			i++;
+			if (i < (int)(sizeof(temp) - 1)) {   /* 防止 temp[512] 栈溢出 */
+				temp[i] = *p;
+				i++;
+			}
 		} else {
 			i=0;
-			memset(temp, 0, 512);
+			memset(temp, 0, sizeof(temp));
 		}
 		p ++;
 

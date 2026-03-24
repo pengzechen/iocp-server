@@ -72,6 +72,7 @@ typedef struct
     int           send_offset;     /* 已发字节数 */
     HANDLE        hFile;           /* 大文件句柄，INVALID_HANDLE_VALUE = 未使用 */
     DWORD         file_remaining;  /* 文件剩余字节数 */
+    DWORD         recv_total;      /* HTTP 请求已累积接收字节数（分包时使用） */
 } PER_HANDLE_DATA, *LPPER_HANDLE_DATA;
 
 
@@ -369,7 +370,9 @@ DWORD WINAPI ProcessIO(LPVOID lpParam)
         }
 
         /* --- 读操作完成（OP_READ）--- */
-        PerIoData->Buffer[BytesTransferred] = '\0';
+        /* 计算本次累积总字节（支持分包追加读） */
+        DWORD total_recv = PerHandleData->recv_total + BytesTransferred;
+        PerIoData->Buffer[total_recv] = '\0';  /* 全部数据后放 null 终止符 */
 
         /* ==== WebSocket 连接：帧解析路径 ==== */
         if (PerHandleData->is_websocket) {
@@ -435,13 +438,24 @@ DWORD WINAPI ProcessIO(LPVOID lpParam)
 
         /* 判断是否收到完整的 HTTP 请求（含 \r\n\r\n） */
         if (!strstr(PerIoData->Buffer, "\r\n\r\n")) {
-            /* 请求还不完整，继续等待 */
-            RESET_IO_FOR_RECV(PerIoData);
+            /* 请求不完整：追加读取，不覆盖已收到的数据 */
+            if (total_recv >= DATA_BUFSIZE - 1) {
+                /* 请求头超缓冲区上限，直接关闭 */
+                close_client(PerHandleData);
+                continue;
+            }
+            PerHandleData->recv_total = total_recv;
+            ZeroMemory(&PerIoData->Overlapped, sizeof(OVERLAPPED));
+            PerIoData->DataBuf.buf = PerIoData->Buffer + total_recv; /* 追加位置 */
+            PerIoData->DataBuf.len = DATA_BUFSIZE - 1 - total_recv;  /* 剩余容量 */
+            PerIoData->Operation   = OP_READ;
             DWORD Flags = 0, dwRecv = 0;
             WSARecv(PerHandleData->Socket, &PerIoData->DataBuf, 1,
                     &dwRecv, &Flags, &PerIoData->Overlapped, NULL);
             continue;
         }
+        /* 请求完整，重置分包计数 */
+        PerHandleData->recv_total = 0;
 
         /* 解析 HTTP 请求 */
         request_t req;

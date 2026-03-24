@@ -31,7 +31,7 @@
 
 //******************  HTTP协议相关 *****************
 // 第一行
-#define HTTP_METHOD_MAX    5
+#define HTTP_METHOD_MAX    8   /* GET/POST/PUT/PATCH/HEAD/OPTIONS/DELETE + \0 */
 #define HTTP_URI_MAX       512
 #define HTTP_PROTOCOL_MAX  5
 #define HTTP_VERSION_MAX   4

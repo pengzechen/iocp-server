@@ -32,7 +32,7 @@
 #define SF_SCAN_INTERVAL_DEFAULT 10
 
 /* 默认缓存内存上限（字节），0 = 不限 */
-#define SF_CACHE_LIMIT_DEFAULT   0
+#define SF_CACHE_LIMIT_DEFAULT   (1024*1024*50)  /* 50MB */
 
 
 /* ---- 对调用者可见的服务结果（与旧版兼容） ---- */
