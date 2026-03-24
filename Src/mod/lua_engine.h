@@ -30,6 +30,14 @@ bool lua_mw_run_before(const request_t *req, res_buf_t *out);
 /* Lua after 中间件链 */
 void lua_mw_run_after(const request_t *req, res_buf_t *res);
 
+/*
+ * 热重载：原子递增世代计数器。
+ * 每个 IOCP 工作线程在下一次处理请求时检测到世代变化，
+ * 自动关闭旧 VM 并以新脚本重建，正在执行的请求不受影响。
+ * 触发方式：Ctrl+Break
+ */
+void lua_engine_reload(void);
+
 /* 释放 Lua 引擎 */
 void lua_engine_free(void);
 

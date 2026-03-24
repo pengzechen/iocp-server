@@ -24,10 +24,29 @@
 static DWORD  g_tls_index = TLS_OUT_OF_INDEXES;
 static char   g_script_dir[512] = {0};
 
-/* 跟踪所有创建的 lua_State，用于 lua_engine_free 统一关闭 */
+/* ================================================================
+ * 热重载：世代计数器
+ *
+ * lua_engine_reload() 只做一件事：原子递增 g_generation。
+ * 每个工作线程拥有一个 LuaSlot（存于 TLS），其中记录
+ * 自己的 lua_State 和建立时的世代号。
+ * lua_engine_get() 居头比较世代：
+ *   - 相同：直接返回旧 VM（快速路径，无锁）。
+ *   - 不同：关闭旧 VM，重新加载脚本，应用新世代号。
+ * 正在执行中的请求会跳过 get()，全程使用旧 VM，不受任何影响。
+ * ================================================================ */
+static volatile LONG g_generation = 0;
+
+typedef struct {
+    lua_State *L;
+    LONG       gen;   /* 建立时的世代号 */
+} LuaSlot;
+
+/* 考证所有 LuaSlot，供 lua_engine_free 统一清理 */
 #define MAX_LUA_STATES 128
-static lua_State   *g_all_states[MAX_LUA_STATES];
-static volatile LONG g_state_count = 0;
+static LuaSlot      *g_all_slots[MAX_LUA_STATES];
+static volatile LONG  g_slot_count = 0;
+static CRITICAL_SECTION g_slot_cs;
 
 /* 仅保护日志输出，避免多线程 printf 交错 */
 static CRITICAL_SECTION g_log_cs;
@@ -435,31 +454,50 @@ static lua_State *create_lua_state(void)
     /* 加载脚本 */
     if (g_script_dir[0]) load_scripts(L, g_script_dir);
 
-    /* 记录到全局数组，供 lua_engine_free 统一关闭 */
-    LONG idx = InterlockedIncrement(&g_state_count) - 1;
-    if (idx < MAX_LUA_STATES) {
-        g_all_states[idx] = L;
-    }
-
     EnterCriticalSection(&g_log_cs);
-    printf("[Lua] VM created for thread %lu (total: %ld)\n",
-           GetCurrentThreadId(), idx + 1);
+    printf("[Lua] VM created for thread %lu (gen=%ld)\n",
+           GetCurrentThreadId(), (long)g_generation);
     LeaveCriticalSection(&g_log_cs);
 
     return L;
 }
 
-/* 获取当前线程的 lua_State（延迟创建） */
+/* 获取当前线程的 lua_State
+ * 歓迎堅向：比较世代号，不符则关闭旧 VM 并重建。 */
 static lua_State *lua_engine_get(void)
 {
     if (g_tls_index == TLS_OUT_OF_INDEXES) return NULL;
 
-    lua_State *L = (lua_State *)TlsGetValue(g_tls_index);
-    if (!L) {
-        L = create_lua_state();
-        if (L) TlsSetValue(g_tls_index, L);
+    LuaSlot *slot = (LuaSlot *)TlsGetValue(g_tls_index);
+    LONG cur_gen  = g_generation;   /* volatile 读取 */
+
+    if (slot) {
+        if (slot->gen == cur_gen) {
+            return slot->L;   /* 快速路径：同一世代，直接复用 */
+        }
+        /* 世代变化：关闭旧 VM，在原 slot 上重建 */
+        if (slot->L) {
+            lua_close(slot->L);
+            slot->L = NULL;
+        }
+    } else {
+        /* 线程第一次使用：分配 slot 并注册到全局表 */
+        slot = (LuaSlot *)calloc(1, sizeof(LuaSlot));
+        if (!slot) return NULL;
+        TlsSetValue(g_tls_index, slot);
+
+        EnterCriticalSection(&g_slot_cs);
+        LONG idx = g_slot_count;
+        if (idx < MAX_LUA_STATES) {
+            g_all_slots[idx] = slot;
+            g_slot_count++;
+        }
+        LeaveCriticalSection(&g_slot_cs);
     }
-    return L;
+
+    slot->L   = create_lua_state();
+    slot->gen = cur_gen;
+    return slot->L;
 }
 
 
@@ -480,12 +518,14 @@ void lua_engine_init(const char *script_dir)
         g_script_dir[sizeof(g_script_dir) - 1] = '\0';
     }
 
-    g_state_count = 0;
-    memset(g_all_states, 0, sizeof(g_all_states));
+    g_generation = 0;
+    g_slot_count = 0;
+    memset(g_all_slots, 0, sizeof(g_all_slots));
 
     InitializeCriticalSection(&g_log_cs);
+    InitializeCriticalSection(&g_slot_cs);
 
-    printf("[SERVER: Info] Lua engine init (per-thread TLS mode, scripts: %s)\n",
+    printf("[SERVER: Info] Lua engine init (per-thread TLS + hot-reload, scripts: %s)\n",
            g_script_dir[0] ? g_script_dir : "(none)");
 }
 
@@ -643,18 +683,34 @@ void lua_mw_run_after(const request_t *req, res_buf_t *res)
 }
 
 
+void lua_engine_reload(void)
+{
+    LONG new_gen = InterlockedIncrement(&g_generation);
+    EnterCriticalSection(&g_log_cs);
+    printf("[Lua] Reload scheduled (gen=%ld) "
+           "\u2014 each worker rebuilds VM on next request\n", (long)new_gen);
+    LeaveCriticalSection(&g_log_cs);
+}
+
+
 void lua_engine_free(void)
 {
     /* 关闭所有线程创建的 lua_State */
-    LONG count = InterlockedCompareExchange(&g_state_count, 0, 0);
+    EnterCriticalSection(&g_slot_cs);
+    LONG count = g_slot_count;
     if (count > MAX_LUA_STATES) count = MAX_LUA_STATES;
     for (LONG i = 0; i < count; i++) {
-        if (g_all_states[i]) {
-            lua_close(g_all_states[i]);
-            g_all_states[i] = NULL;
+        if (g_all_slots[i]) {
+            if (g_all_slots[i]->L) {
+                lua_close(g_all_slots[i]->L);
+                g_all_slots[i]->L = NULL;
+            }
+            free(g_all_slots[i]);
+            g_all_slots[i] = NULL;
         }
     }
-    InterlockedExchange(&g_state_count, 0);
+    g_slot_count = 0;
+    LeaveCriticalSection(&g_slot_cs);
 
     if (g_tls_index != TLS_OUT_OF_INDEXES) {
         TlsFree(g_tls_index);
@@ -662,6 +718,7 @@ void lua_engine_free(void)
     }
 
     DeleteCriticalSection(&g_log_cs);
+    DeleteCriticalSection(&g_slot_cs);
 
     printf("[Lua] Engine freed (%ld VMs closed).\n", (long)count);
 }

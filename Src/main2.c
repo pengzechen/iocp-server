@@ -184,9 +184,16 @@ static int           g_nWorkers    = 0;
  */
 static BOOL WINAPI console_ctrl_handler(DWORD type)
 {
+    /* ---- Ctrl+Break → 热重载 Lua 脚本（不影响当前活跃连接） ---- */
+    if (type == CTRL_BREAK_EVENT) {
+        printf("\r\n[server] Ctrl+Break: reloading Lua scripts...\r\n");
+        fflush(stdout);
+        lua_engine_reload();
+        return TRUE;
+    }
+
     if (type == CTRL_C_EVENT      ||
         type == CTRL_CLOSE_EVENT  ||
-        type == CTRL_BREAK_EVENT  ||
         type == CTRL_SHUTDOWN_EVENT)
     {
         LONG prev = InterlockedCompareExchange(&g_shutdown, 1, 0);
@@ -204,6 +211,56 @@ static BOOL WINAPI console_ctrl_handler(DWORD type)
         return TRUE;
     }
     return FALSE;
+}
+
+/*
+ * stdin 命令线程：在控制台窗口中输入命令并回车执行。
+ *
+ *   reload  ── 热重载 Lua 脚本（不影响活跃连接）
+ *   status  ── 打印当前活跃连接数
+ *   quit    ── 优雅关机（等同第 1 次 Ctrl+C）
+ *   help    ── 打印命令列表
+ *
+ * 线程在 main() 返回时随进程一起退出，无需显式回收。
+ */
+static DWORD WINAPI stdin_cmd_thread(LPVOID lpParam)
+{
+    (void)lpParam;
+    char line[256];
+    while (fgets(line, sizeof(line), stdin)) {
+        /* 去掉末尾换行/回车 */
+        int len = (int)strlen(line);
+        while (len > 0 && (line[len-1] == '\n' || line[len-1] == '\r'))
+            line[--len] = '\0';
+
+        if (_stricmp(line, "reload") == 0) {
+            printf("[server] Reloading Lua scripts...\n");
+            fflush(stdout);
+            lua_engine_reload();
+        } else if (_stricmp(line, "status") == 0) {
+            printf("[server] Active connections: %ld\n", (long)g_active_conn);
+            fflush(stdout);
+        } else if (_stricmp(line, "quit")  == 0 ||
+                   _stricmp(line, "exit")  == 0 ||
+                   _stricmp(line, "stop")  == 0) {
+            LONG prev = InterlockedCompareExchange(&g_shutdown, 1, 0);
+            if (prev == 0) {
+                printf("[server] 优雅关机：已停止接受新连接，等待活跃连接结束...\n");
+                fflush(stdout);
+                closesocket(g_sListen);
+            } else {
+                printf("[server] 强制退出！\n");
+                fflush(stdout);
+                ExitProcess(0);
+            }
+            break;   /* 关机后退出命令循环 */
+        } else if (len > 0) {
+            /* 未知命令，打印帮助 */
+            printf("[server] 可用命令: reload | status | quit\n");
+            fflush(stdout);
+        }
+    }
+    return 0;
 }
 
 /* forward declaration */
@@ -666,12 +723,19 @@ int main(void)
     SOCKET sListen = BindServerOverlapped(PORT);
     printf("Listening on port %d (plain HTTP)...\n", PORT);
     printf("Ctrl+C = 优雅关机  |  Ctrl+C x2 = 立即退出\n");
+    printf("控制台命令: reload | status | quit\n");
 
     /* 初始化生命周期控制，注册控制台信号回调 */
     g_hCompPort = CompletionPort;
     g_sListen   = sListen;
     g_nWorkers  = nThreads;
     SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+
+    /* 启动 stdin 命令线程（接受 reload / status / quit 等文本命令） */
+    {
+        HANDLE h = CreateThread(NULL, 0, stdin_cmd_thread, NULL, 0, NULL);
+        if (h) CloseHandle(h);
+    }
 
     while (g_shutdown == 0) {
         SOCKET sClient = accept(sListen, 0, 0);
