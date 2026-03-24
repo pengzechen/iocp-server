@@ -29,6 +29,9 @@ static char   g_script_dir[512] = {0};
 static lua_State   *g_all_states[MAX_LUA_STATES];
 static volatile LONG g_state_count = 0;
 
+/* 仅保护日志输出，避免多线程 printf 交错 */
+static CRITICAL_SECTION g_log_cs;
+
 /* lightuserdata keys（地址唯一，用作 registry key） */
 static const char REG_KEY_ROUTES    = 'R';
 static const char REG_KEY_BEFORE_MW = 'B';
@@ -336,25 +339,32 @@ static void load_scripts(lua_State *L, const char *dir)
         char filepath[512];
         snprintf(filepath, sizeof(filepath), "%s/%s", dir, fd.cFileName);
 
-        printf("[Lua] Loading: %s ... ", filepath);
-
         lua_pushcfunction(L, lua_msgh);
         int errfunc = lua_gettop(L);
 
         if (luaL_loadfile(L, filepath) != LUA_OK) {
-            fprintf(stderr, "LOAD ERROR: %s\n", lua_tostring(L, -1));
+            EnterCriticalSection(&g_log_cs);
+            fprintf(stderr, "[Lua] Loading: %s ... LOAD ERROR: %s\n",
+                    filepath, lua_tostring(L, -1));
+            LeaveCriticalSection(&g_log_cs);
             lua_pop(L, 2);
             continue;
         }
 
         if (lua_pcall(L, 0, 0, errfunc) != LUA_OK) {
-            fprintf(stderr, "RUN ERROR:\n%s\n", lua_tostring(L, -1));
+            EnterCriticalSection(&g_log_cs);
+            fprintf(stderr, "[Lua] Loading: %s ... RUN ERROR: %s\n",
+                    filepath, lua_tostring(L, -1));
+            LeaveCriticalSection(&g_log_cs);
             lua_pop(L, 2);
             continue;
         }
 
         lua_pop(L, 1);  /* pop msgh */
-        printf("OK\n");
+
+        EnterCriticalSection(&g_log_cs);
+        printf("[Lua] Loading: %s ... OK\n", filepath);
+        LeaveCriticalSection(&g_log_cs);
 
     } while (FindNextFileA(hFind, &fd));
 
@@ -431,8 +441,10 @@ static lua_State *create_lua_state(void)
         g_all_states[idx] = L;
     }
 
+    EnterCriticalSection(&g_log_cs);
     printf("[Lua] VM created for thread %lu (total: %ld)\n",
            GetCurrentThreadId(), idx + 1);
+    LeaveCriticalSection(&g_log_cs);
 
     return L;
 }
@@ -470,6 +482,8 @@ void lua_engine_init(const char *script_dir)
 
     g_state_count = 0;
     memset(g_all_states, 0, sizeof(g_all_states));
+
+    InitializeCriticalSection(&g_log_cs);
 
     printf("[SERVER: Info] Lua engine init (per-thread TLS mode, scripts: %s)\n",
            g_script_dir[0] ? g_script_dir : "(none)");
@@ -646,6 +660,8 @@ void lua_engine_free(void)
         TlsFree(g_tls_index);
         g_tls_index = TLS_OUT_OF_INDEXES;
     }
+
+    DeleteCriticalSection(&g_log_cs);
 
     printf("[Lua] Engine freed (%ld VMs closed).\n", (long)count);
 }

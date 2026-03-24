@@ -51,7 +51,7 @@ end)
 
 -- 全局：Lua 请求日志
 server.use(function(req)
-    print(string.format("[Lua MW] %s %s", req.method, req.path))
+    -- print(string.format("[Lua MW] %s %s", req.method, req.path))
     return "next"
 end)
 
