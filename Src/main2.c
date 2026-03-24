@@ -13,6 +13,7 @@
 #include "mod/ws.h"
 #include "mod/static_file.h"
 #include "mod/middleware.h"
+#include "mod/lua_engine.h"
 #include "views/views.h"
 
 /* MinGW 9.2 的 ws2tcpip.h 缺少此宏，Windows SDK 固定值为 27 */
@@ -484,7 +485,7 @@ DWORD WINAPI ProcessIO(LPVOID lpParam)
             }
         }
 
-        /* ==== before 中间件 ==== */
+        /* ==== C before 中间件 ==== */
         {
             res_buf_t mw_out = {0};
             if (mw_run_before(&req, &mw_out)) {
@@ -496,16 +497,43 @@ DWORD WINAPI ProcessIO(LPVOID lpParam)
             }
         }
 
-        /* ==== 路由分发（优先匹配注册的 view） ==== */
+        /* ==== Lua before 中间件 ==== */
+        {
+            res_buf_t mw_out = {0};
+            if (lua_mw_run_before(&req, &mw_out)) {
+                start_async_write(PerHandleData, AFTER_WRITE_CLOSE,
+                                  mw_out.data, (int)mw_out.size);
+                free(mw_out.data);
+                req_free(&req);
+                continue;
+            }
+        }
+
+        /* ==== C 路由分发（优先匹配） ==== */
         view_fn fn = router_find(req.path);
         if (fn) {
             res_buf_t buf = fn(&req);
             mw_run_after(&req, &buf);
+            lua_mw_run_after(&req, &buf);
             start_async_write(PerHandleData, AFTER_WRITE_CLOSE,
                               buf.data, (int)buf.size);
             free(buf.data);
             req_free(&req);
             continue;
+        }
+
+        /* ==== Lua 路由分发 ==== */
+        {
+            res_buf_t buf = lua_route_dispatch(&req);
+            if (buf.data) {
+                mw_run_after(&req, &buf);
+                lua_mw_run_after(&req, &buf);
+                start_async_write(PerHandleData, AFTER_WRITE_CLOSE,
+                                  buf.data, (int)buf.size);
+                free(buf.data);
+                req_free(&req);
+                continue;
+            }
         }
 
         /* ==== 静态文件服务 ==== */
@@ -561,6 +589,7 @@ int main(void)
     ws_route_init();
     sf_init("./www", 10);    /* 静态文件根目录，每 10 秒扫描 */
     views_register();
+    lua_engine_init("./scripts");  /* Lua 脚本目录 */
 
     HANDLE CompletionPort = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
 

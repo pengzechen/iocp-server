@@ -295,7 +295,7 @@ void views_register(void)
 	ws_route_add("/ws", ws_echo_handler);
 
 	/* 中间件 */
-	mw_use(mw_request_log);      /* 全局 before: 请求日志 */
+	// mw_use(mw_request_log);      /* 全局 before: 请求日志 */
 	mw_use_after(mw_cors);       /* 全局 after:  CORS 头 */
 
 	printf("[SERVER: Info] %d views + %d ws routes + 2 middlewares registered.\n", 8, 1);
