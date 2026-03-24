@@ -40,4 +40,5 @@ add_executable(server2
 )
 target_include_directories(server2 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/lib/lua-5.5.0")
 target_compile_definitions(server2 PRIVATE _WIN32_WINNT=0x0600)
+target_compile_options(server2 PRIVATE -finput-charset=UTF-8 -fexec-charset=UTF-8)
 target_link_libraries(server2 ws2_32 jansson)

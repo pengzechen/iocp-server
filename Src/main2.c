@@ -157,6 +157,55 @@ static void io_free(IO_NODE *n)
 }
 
 
+/* ================================================================
+ * 生命周期控制（优雅关机）
+ *
+ * 停止策略：
+ *   第 1 次 Ctrl+C ── 优雅关机：停止 accept，等待已有连接（含 WebSocket
+ *                      长连接）自然结束，最长等待 DRAIN_TIMEOUT_MS 毫秒。
+ *   第 2 次 Ctrl+C ── 立即 ExitProcess(0)。
+ *
+ * 后台运行方式（Windows）：
+ *   PowerShell: Start-Process -NoNewWindow .\bin\server2.exe
+ *   CMD       : start /b bin\server2.exe
+ *   服务化    : 使用 NSSM（nssm.cc）封装为 Windows Service
+ * ================================================================ */
+#define DRAIN_TIMEOUT_MS 30000   /* 优雅关机最长等待时间（毫秒） */
+
+static volatile LONG g_shutdown    = 0;   /* 0=运行  1=优雅关机中  2=强制 */
+static volatile LONG g_active_conn = 0;   /* 当前活跃连接数 */
+static HANDLE        g_hCompPort   = NULL;
+static SOCKET        g_sListen     = INVALID_SOCKET;
+static int           g_nWorkers    = 0;
+
+/*
+ * Ctrl+C / 窗口关闭 / 系统关机 → 均由此回调响应。
+ * 回调运行在独立线程，只做原子操作 + closesocket 是安全的。
+ */
+static BOOL WINAPI console_ctrl_handler(DWORD type)
+{
+    if (type == CTRL_C_EVENT      ||
+        type == CTRL_CLOSE_EVENT  ||
+        type == CTRL_BREAK_EVENT  ||
+        type == CTRL_SHUTDOWN_EVENT)
+    {
+        LONG prev = InterlockedCompareExchange(&g_shutdown, 1, 0);
+        if (prev == 0) {
+            fprintf(stdout,
+                    "\r\n[server] 优雅关机：已停止接受新连接，等待活跃连接结束..."
+                    "\r\n         再次按 Ctrl+C 可立即强制退出。\r\n");
+            fflush(stdout);
+            closesocket(g_sListen);   /* 使阻塞中的 accept() 立即返回错误 */
+        } else {
+            fprintf(stdout, "\r\n[server] 强制退出！\r\n");
+            fflush(stdout);
+            ExitProcess(0);
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+
 /* forward declaration */
 static void close_client(LPPER_HANDLE_DATA phd);
 
@@ -249,6 +298,7 @@ static void close_client(LPPER_HANDLE_DATA phd)
     if (phd->read_ion)  io_free(phd->read_ion);
     if (phd->write_ion) io_free(phd->write_ion);
     handle_free(phd);
+    InterlockedDecrement(&g_active_conn);   /* 连接关闭，计数递减 */
 }
 
 
@@ -291,6 +341,13 @@ DWORD WINAPI ProcessIO(LPVOID lpParam)
             (PULONG_PTR)&PerHandleData,
             (LPOVERLAPPED *)&PerIoData,
             INFINITE);
+
+        /* 主线程通过 PostQueuedCompletionStatus(port,0,NULL,NULL) 发来的退出信号 */
+        if (ok && PerHandleData == NULL) {
+            /* 链式传递给下一个工作线程，然后本线程退出 */
+            PostQueuedCompletionStatus(g_hCompPort, 0, 0, NULL);
+            return 0;
+        }
 
         if (!ok || BytesTransferred == 0) {
             if (PerHandleData) close_client(PerHandleData);
@@ -578,6 +635,10 @@ DWORD WINAPI ProcessIO(LPVOID lpParam)
 
 int main(void)
 {
+    /* UTF-8 控制台输出，配合 -fexec-charset=UTF-8 编译选项 */
+    SetConsoleOutputCP(CP_UTF8);
+    SetConsoleCP(CP_UTF8);
+
     WSADATA wsd;
     WSAStartup(MAKEWORD(2, 2), &wsd);
 
@@ -604,13 +665,29 @@ int main(void)
 
     SOCKET sListen = BindServerOverlapped(PORT);
     printf("Listening on port %d (plain HTTP)...\n", PORT);
+    printf("Ctrl+C = 优雅关机  |  Ctrl+C x2 = 立即退出\n");
 
-    while (1) {
+    /* 初始化生命周期控制，注册控制台信号回调 */
+    g_hCompPort = CompletionPort;
+    g_sListen   = sListen;
+    g_nWorkers  = nThreads;
+    SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+
+    while (g_shutdown == 0) {
         SOCKET sClient = accept(sListen, 0, 0);
-        if (sClient == INVALID_SOCKET) continue;
+        if (sClient == INVALID_SOCKET) {
+            if (g_shutdown != 0) break;   /* console_ctrl_handler 已关闭 sListen */
+            continue;
+        }
+
+        InterlockedIncrement(&g_active_conn);   /* 新连接，计数递增 */
 
         LPPER_HANDLE_DATA PerHandleData = handle_alloc();
-        if (!PerHandleData) { closesocket(sClient); continue; }
+        if (!PerHandleData) {
+            closesocket(sClient);
+            InterlockedDecrement(&g_active_conn);
+            continue;
+        }
         PerHandleData->Socket = sClient;
 
         int nodelay = 1;
@@ -618,9 +695,20 @@ int main(void)
                    (const char *)&nodelay, sizeof(nodelay));
 
         IO_NODE *read_ion = io_alloc();
-        if (!read_ion) { closesocket(sClient); handle_free(PerHandleData); continue; }
+        if (!read_ion) {
+            closesocket(sClient);
+            handle_free(PerHandleData);
+            InterlockedDecrement(&g_active_conn);
+            continue;
+        }
         IO_NODE *write_ion = io_alloc();
-        if (!write_ion) { io_free(read_ion); closesocket(sClient); handle_free(PerHandleData); continue; }
+        if (!write_ion) {
+            io_free(read_ion);
+            closesocket(sClient);
+            handle_free(PerHandleData);
+            InterlockedDecrement(&g_active_conn);
+            continue;
+        }
 
         PerHandleData->read_ion  = read_ion;
         PerHandleData->write_ion = write_ion;
@@ -638,6 +726,25 @@ int main(void)
                 &PerIoData->Overlapped, NULL);
     }
 
+    /* ---- 优雅 drain：等待已有连接自然结束 ---- */
+    printf("[server] 已停止接受新连接，活跃连接数：%ld，等待中...\n",
+           (long)g_active_conn);
+
+    DWORD drain_start = GetTickCount();
+    while (g_active_conn > 0) {
+        if (GetTickCount() - drain_start > DRAIN_TIMEOUT_MS) {
+            printf("[server] 等待超时（%ds），剩余 %ld 个连接将被强制关闭。\n",
+                   DRAIN_TIMEOUT_MS / 1000, (long)g_active_conn);
+            break;
+        }
+        Sleep(50);
+    }
+
+    /* 通知所有工作线程退出（链式传播，只发 1 次即可） */
+    PostQueuedCompletionStatus(CompletionPort, 0, 0, NULL);
+    Sleep(300);   /* 等工作线程完成当前 GQCS 并退出 */
+
+    printf("[server] 关机完成。\n");
     closesocket(sListen);
     WSACleanup();
     return 0;
