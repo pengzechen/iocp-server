@@ -1,5 +1,3 @@
-/bin
+/bin/demo
 /build
-/lib
-/include
 /Src/lib/lua-5.5.0

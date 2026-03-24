@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title id="page-title">文章 — DevBlog</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f1f5f9;color:#1e293b}
+
+nav{background:#0f172a;height:60px;display:flex;align-items:center;padding:0 6%;position:sticky;top:0;z-index:100;box-shadow:0 2px 16px rgba(0,0,0,.4)}
+.nav-logo{color:#fff;font-size:1.25rem;font-weight:800;text-decoration:none;letter-spacing:.5px}
+.nav-logo em{color:#60a5fa;font-style:normal}
+.nav-links{margin-left:auto;display:flex;gap:24px}
+.nav-links a{color:#94a3b8;text-decoration:none;font-size:.875rem;transition:color .15s}
+.nav-links a:hover{color:#f8fafc}
+
+/* 文章头区域 */
+.post-header{background:linear-gradient(150deg,#0f172a,#1e3a5f);padding:56px 6% 48px;color:#fff}
+.post-header .back{display:inline-flex;align-items:center;gap:6px;color:#60a5fa;text-decoration:none;font-size:.85rem;margin-bottom:24px;transition:opacity .15s}
+.post-header .back:hover{opacity:.75}
+.post-tag{display:inline-block;background:rgba(96,165,250,.2);border:1px solid rgba(96,165,250,.35);color:#93c5fd;padding:3px 12px;border-radius:20px;font-size:.78rem;font-weight:600;margin-bottom:16px}
+.post-header h1{font-size:2rem;font-weight:900;line-height:1.3;letter-spacing:-.3px;max-width:700px}
+.post-meta{margin-top:20px;display:flex;gap:20px;flex-wrap:wrap;font-size:.82rem;color:#64748b}
+.post-meta span{display:flex;align-items:center;gap:5px}
+
+/* 布局 */
+.layout{max-width:1060px;margin:0 auto;padding:48px 6% 80px;display:grid;grid-template-columns:1fr 240px;gap:40px}
+@media(max-width:760px){.layout{grid-template-columns:1fr}}
+
+/* 文章正文 */
+.prose{background:#fff;border-radius:14px;padding:40px;box-shadow:0 1px 8px rgba(0,0,0,.06);line-height:1.8}
+.prose h2{font-size:1.35rem;font-weight:700;color:#0f172a;margin:36px 0 12px;padding-bottom:8px;border-bottom:2px solid #e2e8f0}
+.prose h3{font-size:1.1rem;font-weight:700;color:#0f172a;margin:24px 0 8px}
+.prose p{margin-bottom:16px;color:#374151;font-size:.97rem}
+.prose pre{background:#0f172a;color:#e2e8f0;padding:20px 24px;border-radius:10px;overflow-x:auto;margin:20px 0;font-size:.83rem;line-height:1.6}
+.prose code{font-family:'Cascadia Code','Fira Code','Courier New',monospace;background:#f1f5f9;color:#0f172a;padding:1px 6px;border-radius:4px;font-size:.88em}
+.prose pre code{background:transparent;color:inherit;padding:0;font-size:inherit}
+.prose ul,prose ol{padding-left:1.5em;margin-bottom:16px}
+.prose li{margin-bottom:6px;color:#374151;font-size:.97rem}
+.prose strong{color:#0f172a}
+.prose blockquote{border-left:3px solid #3b82f6;padding:12px 20px;background:#eff6ff;border-radius:0 8px 8px 0;margin:20px 0;color:#1e40af;font-style:italic}
+.prose table{width:100%;border-collapse:collapse;margin:20px 0;font-size:.88rem}
+.prose th{background:#f8fafc;padding:10px 14px;text-align:left;font-weight:600;border:1px solid #e2e8f0;color:#374151}
+.prose td{padding:9px 14px;border:1px solid #e2e8f0;color:#475569}
+.prose tr:hover td{background:#fafafa}
+
+/* 侧边栏 */
+aside{display:flex;flex-direction:column;gap:20px}
+.aside-card{background:#fff;border-radius:14px;padding:20px;box-shadow:0 1px 8px rgba(0,0,0,.06)}
+.aside-card h3{font-size:.82rem;text-transform:uppercase;letter-spacing:.8px;color:#94a3b8;margin-bottom:14px;font-weight:600}
+.aside-card a{display:block;color:#374151;text-decoration:none;font-size:.85rem;padding:6px 0;border-bottom:1px solid #f1f5f9;transition:color .15s}
+.aside-card a:last-child{border-bottom:none}
+.aside-card a:hover{color:#3b82f6}
+.aside-card.toc a{color:#64748b;padding:4px 0;font-size:.82rem}
+.aside-card.toc a.h3{padding-left:12px;font-size:.78rem}
+
+/* 导航按钮 */
+.post-nav{display:flex;gap:16px;margin-top:8px}
+.post-nav a{flex:1;background:#fff;border-radius:10px;padding:14px 16px;text-decoration:none;color:#374151;font-size:.85rem;box-shadow:0 1px 8px rgba(0,0,0,.06);transition:box-shadow .2s}
+.post-nav a:hover{box-shadow:0 4px 16px rgba(0,0,0,.1);color:#3b82f6}
+.post-nav a small{display:block;font-size:.72rem;color:#94a3b8;margin-bottom:4px}
+
+footer{background:#0f172a;color:#475569;text-align:center;padding:28px;font-size:.82rem}
+footer a{color:#60a5fa;text-decoration:none}
+</style>
+</head>
+<body>
+
+<nav>
+  <a class="nav-logo" href="index.html">Dev<em>Blog</em></a>
+  <div class="nav-links">
+    <a href="index.html">首页</a>
+    <a href="archive.html">归档</a>
+    <a href="about.html">关于</a>
+  </div>
+</nav>
+
+<div class="post-header" id="post-header">
+  <a class="back" href="index.html">← 返回首页</a>
+  <div class="post-tag" id="post-tag">加载中…</div>
+  <h1 id="post-title">…</h1>
+  <div class="post-meta">
+    <span id="post-date">📅 —</span>
+    <span id="post-author">✍️ —</span>
+    <span id="post-read">⏱ —</span>
+  </div>
+</div>
+
+<div class="layout">
+  <div>
+    <article class="prose" id="prose">加载中…</article>
+    <div class="post-nav" id="post-nav"></div>
+  </div>
+  <aside>
+    <div class="aside-card toc">
+      <h3>目录</h3>
+      <div id="toc">—</div>
+    </div>
+    <div class="aside-card">
+      <h3>更多文章</h3>
+      <div id="more-posts">—</div>
+    </div>
+  </aside>
+</div>
+
+<footer>
+  Powered by <a href="about.html">IOCP HTTP Server</a> &nbsp;·&nbsp; C99 + Lua 5.5 + OpenSSL
+</footer>
+
+<script>
+const id = parseInt(new URLSearchParams(location.search).get('id')) || 1;
+
+// 加载当前文章
+fetch('/blog/api/post?id=' + id)
+  .then(r => r.json())
+  .then(p => {
+    document.title = p.title + ' — DevBlog';
+    document.getElementById('page-title').textContent = p.title + ' — DevBlog';
+    document.getElementById('post-tag').textContent = p.tag;
+    document.getElementById('post-title').textContent = p.title;
+    document.getElementById('post-date').textContent = '📅 ' + p.date;
+    document.getElementById('post-author').textContent = '✍️ ' + p.author;
+    document.getElementById('post-read').textContent = '⏱ ' + p.read_time;
+    document.getElementById('prose').innerHTML = p.body;
+
+    // 自动生成 TOC
+    const headings = document.getElementById('prose').querySelectorAll('h2,h3');
+    const toc = document.getElementById('toc');
+    if (headings.length) {
+      toc.innerHTML = '';
+      headings.forEach((h, i) => {
+        h.id = 'h' + i;
+        const a = document.createElement('a');
+        a.href = '#h' + i;
+        a.textContent = h.textContent;
+        a.className = h.tagName === 'H3' ? 'h3' : '';
+        toc.appendChild(a);
+      });
+    }
+  })
+  .catch(() => {
+    document.getElementById('prose').textContent = '无法加载文章，请检查服务器连接。';
+  });
+
+// 加载文章列表（用于"更多文章"和上/下篇导航）
+fetch('/blog/api/posts')
+  .then(r => r.json())
+  .then(data => {
+    const posts = data.posts;
+    const moreEl = document.getElementById('more-posts');
+    moreEl.innerHTML = '';
+    posts.forEach(p => {
+      const a = document.createElement('a');
+      a.href = 'post.html?id=' + p.id;
+      a.textContent = p.title;
+      if (p.id === id) a.style.cssText = 'color:#3b82f6;font-weight:600';
+      moreEl.appendChild(a);
+    });
+
+    // 上 / 下篇
+    const idx = posts.findIndex(p => p.id === id);
+    const nav = document.getElementById('post-nav');
+    if (idx > 0) {
+      nav.innerHTML += `<a href="post.html?id=${posts[idx-1].id}"><small>← 上一篇</small>${posts[idx-1].title}</a>`;
+    }
+    if (idx < posts.length - 1) {
+      nav.innerHTML += `<a href="post.html?id=${posts[idx+1].id}" style="text-align:right"><small>下一篇 →</small>${posts[idx+1].title}</a>`;
+    }
+  });
+</script>
+</body>
+</html>
