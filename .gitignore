@@ -1,3 +1,5 @@
 /bin/demo
+*.exe
+*.log
 /build
 /Src/lib/lua-5.5.0
