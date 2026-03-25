@@ -532,10 +532,17 @@ static void dispatch_http(LPPER_HANDLE_DATA PerHandleData, char *http_data)
     }
 
     /* ==== 静态文件服务 ==== */
-    sf_result_t fr = sf_serve(req.path, ka, req.accept_gzip);
+    char if_nm[256] = {0};
+    req_get_param(&req, "If-None-Match", if_nm);
+    sf_result_t fr = sf_serve(req.path, ka, req.accept_gzip, if_nm);
     if (fr.found) {
         PerHandleData->keep_alive_final = ka;
-        if (fr.is_large) {
+        if (fr.not_modified) {
+            /* 304 Not Modified — 仅发送响应头，无 body */
+            start_async_write(PerHandleData, after,
+                              fr.header, fr.header_len);
+            free(fr.header);
+        } else if (fr.is_large) {
             start_chunked_send(PerHandleData,
                                fr.header, fr.header_len,
                                fr.hFile, fr.file_size);

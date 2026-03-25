@@ -41,6 +41,7 @@ typedef struct {
     bool    found;          /* 文件存在且可安全服务 */
     bool    is_large;       /* true = 大文件，需流式发送 */
     bool    is_gzip;        /* true = body 已 gzip 压缩 */
+    bool    not_modified;   /* true = ETag 匹配，应返回 304 */
     char   *header;         /* HTTP 响应头（malloc，调用者负责 free） */
     int     header_len;
     char   *body;           /* 小文件：文件内容副本（malloc），大文件：NULL */
@@ -66,12 +67,15 @@ void sf_set_cache_limit(uint64_t max_bytes);
 
 /*
  * 根据 URI 路径提供文件。
- *   accept_gzip —— 非雹0 时尝试返回 gzip 压缩的小文件
+ *   accept_gzip    —— 非零时尝试返回 gzip 压缩的小文件
+ *   if_none_match  —— 请求头 If-None-Match 字符串，空字符串或 NULL 表示忽略
  *   - 缓存命中 + 小文件 → 从内存返回副本，零磁盘 I/O
  *   - 缓存命中 + 大文件 → 按需 CreateFile 打开句柄
  *   - 缓存未命中 → found=false
+ *   - ETag 匹配 → not_modified=true，header 内含 304 响应
  */
-sf_result_t sf_serve(const char *uri_path, int keep_alive, int accept_gzip);
+sf_result_t sf_serve(const char *uri_path, int keep_alive, int accept_gzip,
+                     const char *if_none_match);
 
 /* 释放 sf_result_t 中的资源（header、body、hFile） */
 void sf_result_free(sf_result_t *r);

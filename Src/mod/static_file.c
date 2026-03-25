@@ -44,6 +44,10 @@ typedef struct sf_entry {
     volatile LONG   last_access;       /* 最后访问 tick (GetTickCount, 32-bit) */
     struct sf_entry *lru_prev;         /* LRU 双向链表（预留） */
     struct sf_entry *lru_next;
+
+    /* HTTP 缓存验证字段 */
+    char            etag[48];          /* ETag 字符串，如 "01D7A8BC12345678-9ABC" */
+    char            last_modified[64]; /* Last-Modified HTTP 日期字符串 */
 } sf_entry_t;
 
 
@@ -115,7 +119,8 @@ static const char *sf_mime_type(const char *path)
  * ============================================================== */
 
 static char *sf_build_header(const char *mime, DWORD file_size, int *out_len,
-                            int keep_alive, int is_gzip)
+                             int keep_alive, int is_gzip,
+                             const char *etag, const char *last_modified)
 {
     char buf[1024];
     time_t now = time(NULL);
@@ -131,12 +136,17 @@ static char *sf_build_header(const char *mime, DWORD file_size, int *out_len,
         "%s"                           /* Content-Encoding (conditional) */
         "%s"                           /* Vary (conditional) */
         "Content-Length: %lu\r\n"
+        // "Cache-Control: no-cache\r\n"
+        "ETag: %s\r\n"
+        "Last-Modified: %s\r\n"
         "Connection: %s\r\n"
         "\r\n",
         date, mime,
         is_gzip ? "Content-Encoding: gzip\r\n" : "",
         is_gzip ? "Vary: Accept-Encoding\r\n"  : "",
         (unsigned long)file_size,
+        etag          ? etag          : "",
+        last_modified ? last_modified : "",
         keep_alive ? "keep-alive" : "close");
 
     char *header = (char *)malloc(n);
@@ -262,6 +272,71 @@ static bool filetime_eq(const FILETIME *a, const FILETIME *b)
 
 
 /* ==============================================================
+ *  ETag / Last-Modified 工具
+ * ============================================================== */
+
+/* FILETIME → HTTP 日期字符串，如 "Tue, 25 Mar 2026 12:00:00 GMT" */
+static void filetime_to_http_date(const FILETIME *ft, char *buf, size_t sz)
+{
+    ULONGLONG ll = ((ULONGLONG)ft->dwHighDateTime << 32) | ft->dwLowDateTime;
+    ll -= 116444736000000000ULL;          /* Windows epoch 转 Unix epoch */
+    time_t t = (time_t)(ll / 10000000ULL);
+    struct tm *gmt = gmtime(&t);
+    if (gmt) strftime(buf, sz, "%a, %d %b %Y %H:%M:%S GMT", gmt);
+    else     strncpy(buf, "Thu, 01 Jan 1970 00:00:00 GMT", sz);
+}
+
+/* ETag 生成：基于 mtime（高低 32 位）+ 文件大小 */
+static void compute_etag(char etag[48], const FILETIME *mtime, DWORD file_size)
+{
+    snprintf(etag, 48, "\"%08lX%08lX-%lX\"",
+             (unsigned long)mtime->dwHighDateTime,
+             (unsigned long)mtime->dwLowDateTime,
+             (unsigned long)file_size);
+}
+
+/*
+ * etag_matches — 检查 if_none_match 列表中是否包含给定 ETag。
+ * 支持单值和逗号分隔的多值列表（如 \"abc\", \"def\"\uff09。
+ */
+static bool etag_matches(const char *if_none_match, const char *etag)
+{
+    if (!if_none_match || !if_none_match[0] || !etag || !etag[0]) return false;
+    if (strcmp(if_none_match, "*") == 0) return true;
+    return strstr(if_none_match, etag) != NULL;
+}
+
+/* 构建 304 Not Modified 响应头 */
+static char *sf_build_304_header(const char *etag, const char *last_modified,
+                                  int keep_alive, int *out_len)
+{
+    char buf[512];
+    char date[64];
+    time_t now = time(NULL);
+    struct tm *gmt = gmtime(&now);
+    strftime(date, sizeof(date), "%a, %d %b %Y %H:%M:%S GMT", gmt);
+
+    int n = snprintf(buf, sizeof(buf),
+        "HTTP/1.1 304 Not Modified\r\n"
+        "Server: IOCP-Server\r\n"
+        "Date: %s\r\n"
+        "ETag: %s\r\n"
+        "Last-Modified: %s\r\n"
+        // "Cache-Control: no-cache\r\n"
+        "Connection: %s\r\n"
+        "\r\n",
+        date,
+        etag          ? etag          : "",
+        last_modified ? last_modified : "",
+        keep_alive ? "keep-alive" : "close");
+
+    char *header = (char *)malloc(n);
+    if (header) { memcpy(header, buf, n); *out_len = n; }
+    return header;
+}
+
+
+/* ==============================================================
  *  后台扫描：递归遍历目录
  * ============================================================== */
 
@@ -310,6 +385,8 @@ static void scan_dir(const char *dir, int root_len, hashmap_t *new_index)
             e->file_size = (fd.nFileSizeHigh == 0) ? fd.nFileSizeLow : 0xFFFFFFFF;
             e->mtime     = fd.ftLastWriteTime;
             e->is_large  = (e->file_size >= SF_SMALL_THRESHOLD);
+            compute_etag(e->etag, &e->mtime, e->file_size);
+            filetime_to_http_date(&e->mtime, e->last_modified, sizeof(e->last_modified));
 
             /* 从旧索引中迁移缓存（如果文件没改动） */
             AcquireSRWLockShared(&g_lock);
@@ -438,7 +515,8 @@ void sf_set_cache_limit(uint64_t max_bytes)
 }
 
 
-sf_result_t sf_serve(const char *uri_path, int keep_alive, int accept_gzip)
+sf_result_t sf_serve(const char *uri_path, int keep_alive, int accept_gzip,
+                     const char *if_none_match)
 {
     sf_result_t r = {0};
     r.hFile = INVALID_HANDLE_VALUE;
@@ -457,9 +535,26 @@ sf_result_t sf_serve(const char *uri_path, int keep_alive, int accept_gzip)
     InterlockedIncrement(&e->access_count);
     InterlockedExchange(&e->last_access, (LONG)GetTickCount());
 
+    /* ==== ETag 条件请求判断（If-None-Match）==== */
+    if (etag_matches(if_none_match, e->etag)) {
+        /* ETag 匹配 → 304 Not Modified，无需传输文件体 */
+        int h304_len = 0;
+        char *h304 = sf_build_304_header(e->etag, e->last_modified,
+                                          keep_alive, &h304_len);
+        ReleaseSRWLockShared(&g_lock);
+        if (h304) {
+            r.found        = true;
+            r.not_modified = true;
+            r.header       = h304;
+            r.header_len   = h304_len;
+        }
+        return r;
+    }
+
     /* 构建响应头（初始不带 gzip，小文件 gzip 路径会重建） */
     int header_len = 0;
-    char *header = sf_build_header(e->mime, e->file_size, &header_len, keep_alive, 0);
+    char *header = sf_build_header(e->mime, e->file_size, &header_len, keep_alive, 0,
+                                   e->etag, e->last_modified);
     if (!header) {
         ReleaseSRWLockShared(&g_lock);
         return r;
@@ -494,7 +589,8 @@ sf_result_t sf_serve(const char *uri_path, int keep_alive, int accept_gzip)
                 free(header);  /* 重建含 gzip 头的版本 */
                 int gz_header_len = 0;
                 header = sf_build_header(e->mime, (DWORD)e->cached_gz_len,
-                                         &gz_header_len, keep_alive, 1);
+                                         &gz_header_len, keep_alive, 1,
+                                         e->etag, e->last_modified);
                 if (!header) {
                     ReleaseSRWLockShared(&g_lock);
                     r.found = false; return r;
@@ -521,7 +617,7 @@ sf_result_t sf_serve(const char *uri_path, int keep_alive, int accept_gzip)
             free(header);
             int plain_header_len = 0;
             header = sf_build_header(e->mime, e->file_size, &plain_header_len,
-                                     keep_alive, 0);
+                                     keep_alive, 0, e->etag, e->last_modified);
             if (!header) {
                 ReleaseSRWLockShared(&g_lock);
                 r.found = false; return r;
