@@ -1,4 +1,4 @@
-/bin/demo
+/bin/www/demo
 *.exe
 *.log
 /build
