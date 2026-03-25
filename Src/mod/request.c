@@ -32,6 +32,7 @@
 	*/
 
 #include "request.h"
+#include "gzip.h"
 
 void req_parse_multi_part (request_t *request, char *boundary ) 
 {
@@ -500,6 +501,12 @@ void req_parse_http(request_t *request, char *data )
 	
 	if(state == 10){
 		printf("[Server: Info] connection break \n");
+	}
+
+	/* 解析 Accept-Encoding 头，确定是否支持 gzip */
+	{
+		char *enc = (char *)hm_get(request->params, "Accept-Encoding");
+		request->accept_gzip = gzip_accepted(enc);
 	}
 
 	

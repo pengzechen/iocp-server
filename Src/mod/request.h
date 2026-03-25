@@ -107,6 +107,8 @@ struct req {
 
 	int 			multi_part_num;
 	struct Multipart * multi    [ MULTI_PART_MAX_NUM];
+
+	int             accept_gzip;   /* 1 = 客户端支持 gzip 压缩 */
 };
 
 typedef struct req request_t;

@@ -40,6 +40,7 @@
 typedef struct {
     bool    found;          /* 文件存在且可安全服务 */
     bool    is_large;       /* true = 大文件，需流式发送 */
+    bool    is_gzip;        /* true = body 已 gzip 压缩 */
     char   *header;         /* HTTP 响应头（malloc，调用者负责 free） */
     int     header_len;
     char   *body;           /* 小文件：文件内容副本（malloc），大文件：NULL */
@@ -65,11 +66,12 @@ void sf_set_cache_limit(uint64_t max_bytes);
 
 /*
  * 根据 URI 路径提供文件。
+ *   accept_gzip —— 非雹0 时尝试返回 gzip 压缩的小文件
  *   - 缓存命中 + 小文件 → 从内存返回副本，零磁盘 I/O
  *   - 缓存命中 + 大文件 → 按需 CreateFile 打开句柄
  *   - 缓存未命中 → found=false
  */
-sf_result_t sf_serve(const char *uri_path, int keep_alive);
+sf_result_t sf_serve(const char *uri_path, int keep_alive, int accept_gzip);
 
 /* 释放 sf_result_t 中的资源（header、body、hFile） */
 void sf_result_free(sf_result_t *r);

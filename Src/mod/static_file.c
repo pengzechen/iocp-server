@@ -13,6 +13,7 @@
  */
 
 #include "static_file.h"
+#include "gzip.h"
 #include "../lib/hashmap/hashmap.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,6 +36,8 @@ typedef struct sf_entry {
 
     /* 小文件缓存 */
     char           *cached_body;       /* malloc 的文件内容，大文件 = NULL */
+    char           *cached_gz_body;    /* gzip 压缩副本（malloc），NULL=未建立 */
+    int             cached_gz_len;     /* cached_gz_body 字节数 */
 
     /* 缓存策略字段（为 LRU 等算法预留） */
     volatile LONG   access_count;      /* 命中计数（InterlockedIncrement） */
@@ -112,7 +115,7 @@ static const char *sf_mime_type(const char *path)
  * ============================================================== */
 
 static char *sf_build_header(const char *mime, DWORD file_size, int *out_len,
-                            int keep_alive)
+                            int keep_alive, int is_gzip)
 {
     char buf[1024];
     time_t now = time(NULL);
@@ -125,10 +128,15 @@ static char *sf_build_header(const char *mime, DWORD file_size, int *out_len,
         "Server: IOCP-Server\r\n"
         "Date: %s\r\n"
         "Content-Type: %s\r\n"
+        "%s"                           /* Content-Encoding (conditional) */
+        "%s"                           /* Vary (conditional) */
         "Content-Length: %lu\r\n"
         "Connection: %s\r\n"
         "\r\n",
-        date, mime, (unsigned long)file_size,
+        date, mime,
+        is_gzip ? "Content-Encoding: gzip\r\n" : "",
+        is_gzip ? "Vary: Accept-Encoding\r\n"  : "",
+        (unsigned long)file_size,
         keep_alive ? "keep-alive" : "close");
 
     char *header = (char *)malloc(n);
@@ -186,6 +194,11 @@ static void entry_evict_body(sf_entry_t *e)
         g_cache_used -= (LONG64)e->file_size;
         free(e->cached_body);
         e->cached_body = NULL;
+    }
+    if (e->cached_gz_body) {
+        free(e->cached_gz_body);
+        e->cached_gz_body = NULL;
+        e->cached_gz_len  = 0;
     }
 }
 
@@ -303,10 +316,13 @@ static void scan_dir(const char *dir, int root_len, hashmap_t *new_index)
             sf_entry_t *old = (sf_entry_t *)hm_get(g_index, uri);
             if (old && filetime_eq(&old->mtime, &e->mtime) && old->cached_body) {
                 /* 文件未变，迁移已有缓存，避免重新读盘 */
-                e->cached_body   = old->cached_body;
-                e->access_count  = old->access_count;
-                e->last_access   = old->last_access;
-                old->cached_body = NULL;  /* 防止旧条目释放时 free */
+                e->cached_body    = old->cached_body;
+                e->cached_gz_body = old->cached_gz_body;
+                e->cached_gz_len  = old->cached_gz_len;
+                e->access_count   = old->access_count;
+                e->last_access    = old->last_access;
+                old->cached_body    = NULL;  /* 防止旧条目释放时 free */
+                old->cached_gz_body = NULL;
             }
             ReleaseSRWLockShared(&g_lock);
 
@@ -422,7 +438,7 @@ void sf_set_cache_limit(uint64_t max_bytes)
 }
 
 
-sf_result_t sf_serve(const char *uri_path, int keep_alive)
+sf_result_t sf_serve(const char *uri_path, int keep_alive, int accept_gzip)
 {
     sf_result_t r = {0};
     r.hFile = INVALID_HANDLE_VALUE;
@@ -441,9 +457,9 @@ sf_result_t sf_serve(const char *uri_path, int keep_alive)
     InterlockedIncrement(&e->access_count);
     InterlockedExchange(&e->last_access, (LONG)GetTickCount());
 
-    /* 构建响应头 */
+    /* 构建响应头（初始不带 gzip，小文件 gzip 路径会重建） */
     int header_len = 0;
-    char *header = sf_build_header(e->mime, e->file_size, &header_len, keep_alive);
+    char *header = sf_build_header(e->mime, e->file_size, &header_len, keep_alive, 0);
     if (!header) {
         ReleaseSRWLockShared(&g_lock);
         return r;
@@ -454,21 +470,74 @@ sf_result_t sf_serve(const char *uri_path, int keep_alive)
     r.header_len = header_len;
     r.file_size  = e->file_size;
     r.is_large   = e->is_large;
+    r.is_gzip    = false;  /* 默认不压缩 */
 
-    if (!e->is_large && e->cached_body) {
-        /* 小文件：从内存缓存拷贝一份 */
-        r.body = (char *)malloc(e->file_size);
-        if (r.body) {
-            memcpy(r.body, e->cached_body, e->file_size);
-            r.body_len = (int)e->file_size;
-        } else {
-            free(header);
-            r.found = false;
-            r.header = NULL;
+    /* 小文件：尝试 gzip 路径 */
+    if (!e->is_large)
+    {
+        int try_gz = accept_gzip && gzip_mime_compressible(e->mime);
+
+        if (try_gz && e->cached_body)
+        {
+            /* 按需建立 gz 缓存（仅建立一次） */
+            if (!e->cached_gz_body) {
+                char  *gz  = NULL;
+                size_t gsz = 0;
+                if (gzip_compress(e->cached_body, e->file_size, &gz, &gsz) == 0) {
+                    e->cached_gz_body = gz;
+                    e->cached_gz_len  = (int)gsz;
+                }
+            }
+
+            if (e->cached_gz_body) {
+                /* 使用压缩缓存 */
+                free(header);  /* 重建含 gzip 头的版本 */
+                int gz_header_len = 0;
+                header = sf_build_header(e->mime, (DWORD)e->cached_gz_len,
+                                         &gz_header_len, keep_alive, 1);
+                if (!header) {
+                    ReleaseSRWLockShared(&g_lock);
+                    r.found = false; return r;
+                }
+                r.header     = header;
+                r.header_len = gz_header_len;
+                r.file_size  = (DWORD)e->cached_gz_len;
+
+                r.body = (char *)malloc(e->cached_gz_len);
+                if (r.body) {
+                    memcpy(r.body, e->cached_gz_body, e->cached_gz_len);
+                    r.body_len = e->cached_gz_len;
+                    r.is_gzip  = true;
+                } else {
+                    free(header); r.found = false; r.header = NULL;
+                }
+                ReleaseSRWLockShared(&g_lock);
+                return r;
+            }
         }
-        ReleaseSRWLockShared(&g_lock);
-    } else if (!e->is_large && !e->cached_body) {
-        /* 小文件但缓存被淘汰了，从磁盘读 */
+
+        if (e->cached_body) {
+            /* 小文件普通路径（无 gz 或客户端不支持） */
+            free(header);
+            int plain_header_len = 0;
+            header = sf_build_header(e->mime, e->file_size, &plain_header_len,
+                                     keep_alive, 0);
+            if (!header) {
+                ReleaseSRWLockShared(&g_lock);
+                r.found = false; return r;
+            }
+            r.header     = header;
+            r.header_len = plain_header_len;
+
+            r.body = (char *)malloc(e->file_size);
+            if (r.body) {
+                memcpy(r.body, e->cached_body, e->file_size);
+                r.body_len = (int)e->file_size;
+            } else {
+                free(header); r.found = false; r.header = NULL;
+            }
+            ReleaseSRWLockShared(&g_lock);
+        } else {
         char disk[MAX_PATH];
         strncpy(disk, e->disk_path, MAX_PATH);
         DWORD fsize = e->file_size;
@@ -490,6 +559,7 @@ sf_result_t sf_serve(const char *uri_path, int keep_alive)
             free(header); r.found = false; r.header = NULL;
         }
         CloseHandle(hf);
+        }   /* end else (!e->cached_body) */
     } else {
         /* 大文件：按需打开句柄 */
         char disk[MAX_PATH];

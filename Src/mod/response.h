@@ -41,6 +41,8 @@ typedef struct _Response {
 	char Content_type[64];
 	char Set_cookie[128];
 	char Connection[64];
+	char Content_encoding[40];    /* "Content-Encoding: gzip\r\n" 或空 */
+	char Vary[32];                /* "Vary: Accept-Encoding\r\n" 或空 */
 	char *pbody;
 	unsigned int body_size;
 } response_t;
@@ -86,6 +88,14 @@ res_buf_t res_build_403(void);
 
 /* 设置 Connection 头："keep-alive" 或 "close" */
 void res_set_connection(response_t *res, int keep_alive);
+
+/*
+ * 对已构建的 res_buf_t（header+body 整体缓冲区）执行 gzip 压缩并重组。
+ * 仅当 accept_gzip != 0 且 MIME 可压缩时才压缩。
+ * 成功压缩时原 buf->data 被 free 并替换为新缓冲区。
+ * 失败/跳过时 buf 不变。
+ */
+void res_buf_gzip_compress(res_buf_t *buf, int accept_gzip, const char *mime);
 
 #ifdef __cplusplus
 }

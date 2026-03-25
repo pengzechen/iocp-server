@@ -14,6 +14,7 @@
 #include "mod/static_file.h"
 #include "mod/middleware.h"
 #include "mod/lua_engine.h"
+#include "mod/gzip.h"
 #include "views/views.h"
 
 /* MinGW 9.2 的 ws2tcpip.h 缺少此宏，Windows SDK 固定值为 27 */
@@ -507,6 +508,7 @@ static void dispatch_http(LPPER_HANDLE_DATA PerHandleData, char *http_data)
         res_buf_t buf = fn(&req);
         mw_run_after(&req, &buf);
         lua_mw_run_after(&req, &buf);
+        res_buf_gzip_compress(&buf, req.accept_gzip, "text/html");
         start_async_write(PerHandleData, after,
                           buf.data, (int)buf.size);
         free(buf.data);
@@ -520,6 +522,7 @@ static void dispatch_http(LPPER_HANDLE_DATA PerHandleData, char *http_data)
         if (buf.data) {
             mw_run_after(&req, &buf);
             lua_mw_run_after(&req, &buf);
+            res_buf_gzip_compress(&buf, req.accept_gzip, "text/html");
             start_async_write(PerHandleData, after,
                               buf.data, (int)buf.size);
             free(buf.data);
@@ -529,7 +532,7 @@ static void dispatch_http(LPPER_HANDLE_DATA PerHandleData, char *http_data)
     }
 
     /* ==== 静态文件服务 ==== */
-    sf_result_t fr = sf_serve(req.path, ka);
+    sf_result_t fr = sf_serve(req.path, ka, req.accept_gzip);
     if (fr.found) {
         PerHandleData->keep_alive_final = ka;
         if (fr.is_large) {
