@@ -44,7 +44,14 @@ void res_init(response_t *res)
 	res_time_str(time_str, sizeof(time_str));
 	snprintf(res->Date, sizeof(res->Date), "Date: %s\r\n", time_str);
 
-	snprintf(res->Connection, sizeof(res->Connection), "Connection: close\r\n");
+	snprintf(res->Connection, sizeof(res->Connection), "Connection: keep-alive\r\n");
+}
+
+/* 设置 Connection 头 */
+void res_set_connection(response_t *res, int keep_alive)
+{
+	snprintf(res->Connection, sizeof(res->Connection),
+			 "Connection: %s\r\n", keep_alive ? "keep-alive" : "close");
 }
 
 /* 设置状态行 */

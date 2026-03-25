@@ -111,7 +111,8 @@ static const char *sf_mime_type(const char *path)
  *  HTTP 响应头构建
  * ============================================================== */
 
-static char *sf_build_header(const char *mime, DWORD file_size, int *out_len)
+static char *sf_build_header(const char *mime, DWORD file_size, int *out_len,
+                            int keep_alive)
 {
     char buf[1024];
     time_t now = time(NULL);
@@ -125,9 +126,10 @@ static char *sf_build_header(const char *mime, DWORD file_size, int *out_len)
         "Date: %s\r\n"
         "Content-Type: %s\r\n"
         "Content-Length: %lu\r\n"
-        "Connection: close\r\n"
+        "Connection: %s\r\n"
         "\r\n",
-        date, mime, (unsigned long)file_size);
+        date, mime, (unsigned long)file_size,
+        keep_alive ? "keep-alive" : "close");
 
     char *header = (char *)malloc(n);
     if (header) { memcpy(header, buf, n); *out_len = n; }
@@ -420,7 +422,7 @@ void sf_set_cache_limit(uint64_t max_bytes)
 }
 
 
-sf_result_t sf_serve(const char *uri_path)
+sf_result_t sf_serve(const char *uri_path, int keep_alive)
 {
     sf_result_t r = {0};
     r.hFile = INVALID_HANDLE_VALUE;
@@ -441,7 +443,7 @@ sf_result_t sf_serve(const char *uri_path)
 
     /* 构建响应头 */
     int header_len = 0;
-    char *header = sf_build_header(e->mime, e->file_size, &header_len);
+    char *header = sf_build_header(e->mime, e->file_size, &header_len, keep_alive);
     if (!header) {
         ReleaseSRWLockShared(&g_lock);
         return r;

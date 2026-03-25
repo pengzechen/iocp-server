@@ -110,6 +110,7 @@ typedef struct
     HANDLE        hFile;           /* 大文件句柄，INVALID_HANDLE_VALUE = 未使用 */
     DWORD         file_remaining;  /* 文件剩余字节数 */
     DWORD         recv_total;      /* HTTP 请求已累积接收字节数（分包时使用） */
+    int           keep_alive_final; /* 多块发送完毕后的最终动作（0=close, 1=keep-alive） */
     /* 大 body 接收状态（Content-Length > DATA_BUFSIZE 时使用） */
     char         *full_buf;        /* headers+body 合并缓冲区（malloc），NULL=未使用 */
     int           full_total;      /* full_buf 应填总字节数 */
@@ -433,11 +434,27 @@ static long get_content_length(const char *buf)
  * 可以是 PerIoData->Buffer（小请求）或 full_buf（大 body）。
  * 函数不负责释放 http_data，由调用方处理。
  * ================================================================ */
+/* 判断请求是否要求 keep-alive */
+static int should_keep_alive(const request_t *req)
+{
+    char conn[64] = {0};
+    req_get_param(req, "Connection", conn);
+    /* 客户端明确要求关闭 */
+    if (_stricmp(conn, "close") == 0) return 0;
+    /* HTTP/1.0 默认不 keep-alive，除非显式请求 */
+    if (strcmp(req->version, "1.0") == 0)
+        return (_stricmp(conn, "keep-alive") == 0);
+    return 1;  /* HTTP/1.1 默认 keep-alive */
+}
+
 static void dispatch_http(LPPER_HANDLE_DATA PerHandleData, char *http_data)
 {
     request_t req;
     req_parse_init(&req);
     req_parse_http(&req, http_data);
+
+    int ka    = should_keep_alive(&req);
+    int after = ka ? AFTER_WRITE_READ : AFTER_WRITE_CLOSE;
 
     log_info(__FILE__, __LINE__, "%s %s", req.method, req.path);
 
@@ -464,7 +481,7 @@ static void dispatch_http(LPPER_HANDLE_DATA PerHandleData, char *http_data)
     {
         res_buf_t mw_out = {0};
         if (mw_run_before(&req, &mw_out)) {
-            start_async_write(PerHandleData, AFTER_WRITE_CLOSE,
+            start_async_write(PerHandleData, after,
                               mw_out.data, (int)mw_out.size);
             free(mw_out.data);
             req_free(&req);
@@ -476,7 +493,7 @@ static void dispatch_http(LPPER_HANDLE_DATA PerHandleData, char *http_data)
     {
         res_buf_t mw_out = {0};
         if (lua_mw_run_before(&req, &mw_out)) {
-            start_async_write(PerHandleData, AFTER_WRITE_CLOSE,
+            start_async_write(PerHandleData, after,
                               mw_out.data, (int)mw_out.size);
             free(mw_out.data);
             req_free(&req);
@@ -490,7 +507,7 @@ static void dispatch_http(LPPER_HANDLE_DATA PerHandleData, char *http_data)
         res_buf_t buf = fn(&req);
         mw_run_after(&req, &buf);
         lua_mw_run_after(&req, &buf);
-        start_async_write(PerHandleData, AFTER_WRITE_CLOSE,
+        start_async_write(PerHandleData, after,
                           buf.data, (int)buf.size);
         free(buf.data);
         req_free(&req);
@@ -503,7 +520,7 @@ static void dispatch_http(LPPER_HANDLE_DATA PerHandleData, char *http_data)
         if (buf.data) {
             mw_run_after(&req, &buf);
             lua_mw_run_after(&req, &buf);
-            start_async_write(PerHandleData, AFTER_WRITE_CLOSE,
+            start_async_write(PerHandleData, after,
                               buf.data, (int)buf.size);
             free(buf.data);
             req_free(&req);
@@ -512,8 +529,9 @@ static void dispatch_http(LPPER_HANDLE_DATA PerHandleData, char *http_data)
     }
 
     /* ==== 静态文件服务 ==== */
-    sf_result_t fr = sf_serve(req.path);
+    sf_result_t fr = sf_serve(req.path, ka);
     if (fr.found) {
+        PerHandleData->keep_alive_final = ka;
         if (fr.is_large) {
             start_chunked_send(PerHandleData,
                                fr.header, fr.header_len,
@@ -755,7 +773,16 @@ static void on_write_complete(LPPER_HANDLE_DATA phd,
             CloseHandle(phd->hFile);
             phd->hFile = INVALID_HANDLE_VALUE;
         }
-        close_client(phd);
+        /* keep-alive：发完后投递下一次读，而不是关闭 */
+        if (phd->keep_alive_final) {
+            PER_IO_OPERATION_DATA *rio = &phd->read_ion->data;
+            RESET_IO_FOR_RECV(rio);
+            DWORD Flags = 0, dwRecv = 0;
+            WSARecv(phd->Socket, &rio->DataBuf, 1,
+                    &dwRecv, &Flags, &rio->Overlapped, NULL);
+        } else {
+            close_client(phd);
+        }
         return;
     }
 

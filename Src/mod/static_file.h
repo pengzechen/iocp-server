@@ -69,7 +69,7 @@ void sf_set_cache_limit(uint64_t max_bytes);
  *   - 缓存命中 + 大文件 → 按需 CreateFile 打开句柄
  *   - 缓存未命中 → found=false
  */
-sf_result_t sf_serve(const char *uri_path);
+sf_result_t sf_serve(const char *uri_path, int keep_alive);
 
 /* 释放 sf_result_t 中的资源（header、body、hFile） */
 void sf_result_free(sf_result_t *r);

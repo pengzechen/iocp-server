@@ -68,6 +68,33 @@ def do_request(method, path):
         return time.perf_counter() - t0, 0, str(e)
 
 
+def do_request_keepalive(method, path, n_per_conn):
+    """在同一连接上发送 n_per_conn 个请求（Keep-Alive），
+    返回 (total_elapsed, list_of_ok, list_of_errors)"""
+    latencies = []
+    errors = []
+    try:
+        conn = _connect()
+        for _ in range(n_per_conn):
+            t0 = time.perf_counter()
+            try:
+                conn.request(method, path)
+                resp = conn.getresponse()
+                resp.read()
+                elapsed = time.perf_counter() - t0
+                latencies.append((elapsed, resp.status, None))
+            except Exception as e:
+                latencies.append((time.perf_counter() - t0, 0, str(e)))
+                # 连接可能已断，重建
+                try: conn.close()
+                except: pass
+                conn = _connect()
+        conn.close()
+    except Exception as e:
+        errors.append(str(e))
+    return latencies
+
+
 # ---------- 单端点压测 ----------
 
 def bench_endpoint(label, method, path, concurrency, total):
@@ -103,6 +130,56 @@ def bench_endpoint(label, method, path, concurrency, total):
         "errors":  len(errors),
         "wall":    wall,
         "qps":     total / wall if wall > 0 else 0,
+    }
+
+    if latencies:
+        latencies.sort()
+        n = len(latencies)
+        result["avg"] = statistics.mean(latencies) * 1000
+        result["p50"] = latencies[int(n * 0.50)] * 1000
+        result["p90"] = latencies[int(n * 0.90)] * 1000
+        result["p99"] = latencies[min(int(n * 0.99), n - 1)] * 1000
+    else:
+        result["avg"] = result["p50"] = result["p90"] = result["p99"] = 0
+
+    return result
+
+
+def bench_endpoint_keepalive(label, method, path, concurrency, total):
+    """Keep-Alive 模式：每个线程复用连接连续发请求"""
+    n_per_conn = max(1, total // concurrency)
+    actual_total = n_per_conn * concurrency
+
+    latencies = []
+    errors    = []
+    ok_count  = 0
+
+    wall_start = time.perf_counter()
+
+    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        futures = [pool.submit(do_request_keepalive, method, path, n_per_conn)
+                   for _ in range(concurrency)]
+        for f in as_completed(futures):
+            results_list = f.result()
+            for elapsed, status, err in results_list:
+                if err:
+                    errors.append(err)
+                else:
+                    latencies.append(elapsed)
+                    if 200 <= status < 400:
+                        ok_count += 1
+
+    wall = time.perf_counter() - wall_start
+    print(f"  [{label}] {len(latencies)+len(errors)}/{actual_total}")
+
+    result = {
+        "label":   label,
+        "path":    path,
+        "total":   actual_total,
+        "ok":      ok_count,
+        "errors":  len(errors),
+        "wall":    wall,
+        "qps":     actual_total / wall if wall > 0 else 0,
     }
 
     if latencies:
@@ -211,15 +288,22 @@ def main():
         bl = serial_baseline(method, path)
         baselines.append((label, bl))
 
-    # 并发压测
-    print(f"[*] 并发压测 (并发={CONCURRENCY}, 每端点={TOTAL})...\n")
+    # 并发压测 (短连接)
+    print(f"[*] 并发压测 — 短连接 (并发={CONCURRENCY}, 每端点={TOTAL})...\n")
     results = []
     for label, method, path, _ in ENDPOINTS:
         r = bench_endpoint(label, method, path, CONCURRENCY, TOTAL)
         results.append(r)
 
+    # 并发压测 (Keep-Alive)
+    print(f"\n[*] 并发压测 — Keep-Alive (并发={CONCURRENCY}, 每端点={TOTAL})...\n")
+    results_ka = []
+    for label, method, path, _ in ENDPOINTS:
+        r = bench_endpoint_keepalive(f"{label} [KA]", method, path, CONCURRENCY, TOTAL)
+        results_ka.append(r)
+
     # 汇总
-    print_table(results, baselines)
+    print_table(results + results_ka, baselines)
 
 
 if __name__ == "__main__":

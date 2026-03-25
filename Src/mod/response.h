@@ -84,6 +84,9 @@ res_buf_t res_build_200(const char *body);
 res_buf_t res_build_404(void);
 res_buf_t res_build_403(void);
 
+/* 设置 Connection 头："keep-alive" 或 "close" */
+void res_set_connection(response_t *res, int keep_alive);
+
 #ifdef __cplusplus
 }
 #endif
