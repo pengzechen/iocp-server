@@ -188,6 +188,198 @@ if (strstr(buf, "\r\n\r\n") == NULL) {
 <blockquote>对于大多数 Web 场景，80% 的 C 性能 + 100% 的 Lua 灵活性是非常划算的选择。</blockquote>
 ]]
     },
+    {
+        id = 7,
+        title = "服务器全貌：架构、特性与使用指南",
+        tag = "项目总览",
+        date = "2026-03-26",
+        read_time = "12 分钟",
+        author = "IOCP 开发者",
+        excerpt = "一篇综合介绍文章，覆盖 IOCP 网络层、路由系统、Lua 脚本引擎、静态文件、WebSocket、Session、配置系统等所有模块的设计与使用方法。",
+        body = [[
+<h2>项目简介</h2>
+<p>这是一个基于 <strong>Windows IOCP（I/O Completion Ports）</strong> 的高性能 HTTP/WebSocket 服务器，使用 C99 编写，内嵌 Lua 5.5 作为脚本引擎。整个项目从底层 socket 到 Lua API 均手工实现，无第三方 Web 框架依赖。</p>
+
+<h2>一、IOCP 网络层</h2>
+<p>网络核心基于 Windows IOCP 完成端口，配合 AcceptEx 预投递连接池实现真正的零拷贝异步接受。</p>
+<ul>
+<li><strong>AcceptEx 预投递池</strong>：默认预投递 16 个接受操作（最大 32），新连接到达时无需额外系统调用</li>
+<li><strong>工作线程</strong>：默认 CPU 核数 × 2，可通过配置文件调整</li>
+<li><strong>连接池</strong>：4096 个 <code>conn_t</code> 预分配，侵入式链表管理，O(1) 分配与回收</li>
+<li><strong>IPv6 双栈</strong>：单端口同时监听 IPv4 和 IPv6（IPv4-mapped）</li>
+<li><strong>大 body 分包接收</strong>：超大请求体分多次 IOCP 事件递增接收，超限返回 <code>413</code> 并 drain 数据</li>
+</ul>
+<pre><code>// 工作线程循环
+DWORD bytes; ULONG_PTR key; OVERLAPPED *ov;
+GetQueuedCompletionStatus(iocp, &amp;bytes, &amp;key, &amp;ov, INFINITE);</code></pre>
+
+<h2>二、路由系统</h2>
+<p>路由同时支持 C 层注册和 Lua 层注册，三种匹配模式：</p>
+<table>
+<thead><tr><th>类型</th><th>机制</th><th>示例</th></tr></thead>
+<tbody>
+<tr><td>精确路由</td><td>hashmap O(1)</td><td><code>GET /api/users</code></td></tr>
+<tr><td>参数路由</td><td>模式数组顺序匹配</td><td><code>/users/:id</code></td></tr>
+<tr><td>通配符路由</td><td>前缀匹配</td><td><code>/files/*path</code></td></tr>
+</tbody>
+</table>
+<p>Lua API 示例：</p>
+<pre><code>-- 路径参数路由
+server.route("GET", "/users/:id", function(req)
+    local user_id = req.route_params["id"]
+    return { status = 200, body = "User: " .. user_id }
+end)
+
+-- 通配符路由
+server.route("GET", "/files/*path", function(req)
+    return { status = 200, body = "File: " .. req.route_params["path"] }
+end)</code></pre>
+
+<h2>三、中间件系统</h2>
+<p>支持前置（before）和后置（after）两种中间件，可在 C 层或 Lua 层注册：</p>
+<pre><code>-- 前置：认证检查
+server.use(function(req)
+    if req.path:match("^/admin") and not req.headers["Authorization"] then
+        return { status = 401, body = "Unauthorized" }
+    end
+    return "next"  -- 继续下一个处理器
+end)
+
+-- 后置：注入 CORS 头
+server.use_after(function(req, res)
+    res.headers["Access-Control-Allow-Origin"] = "*"
+end)</code></pre>
+<p>前置中间件返回 <code>"next"</code> 表示放行，返回响应对象则短路（直接响应客户端）。</p>
+
+<h2>四、Lua 脚本引擎</h2>
+<p>每个 IOCP 工作线程拥有独立的 <code>lua_State</code>，通过 Windows TLS（Thread Local Storage）管理，实现完全无锁的并发执行。</p>
+<ul>
+<li><strong>Per-thread VM</strong>：16 个线程各自一个 VM，无任何 Lua 层锁竞争</li>
+<li><strong>热重载</strong>：运行时输入 <code>reload</code> 命令即可重载所有 Lua 脚本，不中断活跃连接</li>
+<li><strong>自动加载</strong>：启动时扫描 <code>scripts_dir</code> 下所有 <code>.lua</code> 文件</li>
+</ul>
+<p>Lua 路由处理函数中可用的 <code>req</code> 对象字段：</p>
+<pre><code>req.method          -- "GET" / "POST" / ...
+req.path            -- "/api/users"
+req.query["key"]    -- 查询字符串参数
+req.headers["key"]  -- HTTP 请求头
+req.route_params["key"]  -- 路由捕获参数
+req.body            -- 请求体字符串</code></pre>
+<p>响应格式（返回 Lua table）：</p>
+<pre><code>return {
+    status       = 200,
+    content_type = "application/json; charset=utf-8",
+    body         = json_encode(data),
+}</code></pre>
+
+<h2>五、静态文件服务</h2>
+<p>将 <code>www_root</code> 目录下的文件通过 HTTP 直接暴露，具备生产级缓存机制：</p>
+<ul>
+<li><strong>内存缓存</strong>：小于 2MB 的文件全量缓存，大文件流式发送</li>
+<li><strong>ETag + 304</strong>：自动 HTTP 协商缓存，避免重复传输</li>
+<li><strong>gzip 双副本</strong>：文本类型文件同时缓存原始和 gzip 压缩版本</li>
+<li><strong>后台扫描线程</strong>：定期扫描文件变更（默认每 10 秒），自动更新缓存</li>
+<li><strong>SRWLOCK</strong>：读写锁保护缓存哈希表，读操作完全无锁竞争</li>
+<li><strong>28 种 MIME 类型</strong>：内置 .html/.css/.js/.json/.png/.svg 等常用类型映射</li>
+</ul>
+
+<h2>六、WebSocket 支持</h2>
+<p>内置 WebSocket 实现（SHA-1 + Base64 自实现，无 OpenSSL 依赖），支持文本/二进制帧：</p>
+<pre><code>-- Lua 注册 WebSocket 路由
+server.ws("/chat/:room", function(msg)
+    return "echo: " .. msg
+end)</code></pre>
+<p>支持 TEXT、BINARY、PING/PONG、CLOSE 帧的完整处理。</p>
+
+<h2>七、Session 系统</h2>
+<p>内存 hashmap + <code>CRITICAL_SECTION</code> 实现的轻量 Session：</p>
+<ul>
+<li>Session ID：10 字符随机字符串（a-zA-Z0-9），存于 Cookie <code>dmfsession</code></li>
+<li>默认过期时间 300 秒</li>
+<li>API：<code>session_create</code>、<code>session_get_r</code>、<code>session_set_r</code>、<code>session_destroy</code></li>
+</ul>
+
+<h2>八、日志系统</h2>
+<p>异步生产者-消费者模型，<code>log_write()</code> 仅入队，后台专用线程负责写文件，不阻塞工作线程：</p>
+<pre><code>// 4 个级别：info=0, debug=1, warn=2, error=3
+LOG_INFO("server started on port %d", g_cfg.port);
+LOG_ERROR("connection pool exhausted");</code></pre>
+<ul>
+<li>文件大小轮转（默认 10MB）</li>
+<li>启动前通过 <code>log_configure(file, level)</code> 配置路径和最低级别</li>
+</ul>
+
+<h2>九、Gzip 压缩</h2>
+<p>动态响应和静态文件均支持 gzip 压缩，压缩条件：</p>
+<ul>
+<li>客户端发送 <code>Accept-Encoding: gzip</code></li>
+<li>原始内容大于 1KB</li>
+<li>MIME 类型为文本类（text/*、application/json、application/javascript 等）</li>
+<li>压缩后体积确实更小</li>
+</ul>
+
+<h2>十、优雅关机</h2>
+<p>两阶段关机策略：</p>
+<ul>
+<li><strong>第 1 次 Ctrl+C</strong>：停止接受新连接，等待活跃连接自然结束（最长 <code>drain_timeout_sec</code>，默认 30 秒）</li>
+<li><strong>第 2 次 Ctrl+C</strong>：立即强制退出（<code>ExitProcess(0)</code>）</li>
+</ul>
+
+<h2>十一、运行时控制台命令</h2>
+<p>服务器运行时可直接在终端输入命令：</p>
+<table>
+<thead><tr><th>命令</th><th>功能</th></tr></thead>
+<tbody>
+<tr><td><code>reload</code></td><td>热重载所有 Lua 脚本（不中断活跃连接）</td></tr>
+<tr><td><code>status</code></td><td>显示当前活跃连接数</td></tr>
+<tr><td><code>quit</code></td><td>触发优雅关机</td></tr>
+<tr><td><code>help</code></td><td>显示命令帮助</td></tr>
+</tbody>
+</table>
+
+<h2>十二、配置系统（config.lua）</h2>
+<p>使用 Lua 脚本作为配置文件，启动时传入路径，未传入则在可执行文件同目录自动生成默认 <code>config.lua</code>：</p>
+<pre><code>server2.exe                    -- 自动使用 ./config.lua
+server2.exe /path/config.lua   -- 指定配置文件</code></pre>
+<p>配置文件结构：</p>
+<pre><code>server = {
+    port             = 8080,
+    iocp_threads     = 0,        -- 0 = CPU核数×2
+    conn_pool_size   = 4096,
+    accept_pool_size = 16,
+    max_body_size    = 16 * 1024 * 1024,
+    drain_timeout    = 30,
+    www_root         = "./www",
+    scripts_dir      = "./scripts",
+}
+
+log = {
+    file    = "server.log",
+    level   = "info",    -- info / debug / warn / error
+    max_mb  = 10,
+}
+
+static = {
+    scan_interval = 10,  -- 后台扫描间隔（秒）
+    cache_mb      = 50,  -- 静态文件缓存内存上限（MB）
+}</code></pre>
+
+<h2>并发设计总结</h2>
+<table>
+<thead><tr><th>模块</th><th>并发策略</th><th>特性</th></tr></thead>
+<tbody>
+<tr><td>网络 I/O</td><td>IOCP 完成端口</td><td>内核级无锁分发</td></tr>
+<tr><td>连接池</td><td>自旋临界区</td><td>O(1) 分配</td></tr>
+<tr><td>路由 / 中间件</td><td>只读，无锁</td><td>注册后不变</td></tr>
+<tr><td>Lua VM</td><td>Per-thread TLS</td><td>完全无锁</td></tr>
+<tr><td>静态文件缓存</td><td>SRWLOCK</td><td>读多写少</td></tr>
+<tr><td>Session</td><td>CRITICAL_SECTION</td><td>细粒度保护</td></tr>
+<tr><td>日志</td><td>生产者-消费者队列</td><td>零阻塞写入</td></tr>
+</tbody>
+</table>
+<blockquote>无全局锁竞争瓶颈，同一台机器上可轻松支持数万并发连接。</blockquote>
+]]
+    },
 }
 
 return POSTS
