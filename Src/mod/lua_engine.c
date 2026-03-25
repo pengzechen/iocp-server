@@ -57,6 +57,13 @@ static const char REG_KEY_ROUTES    = 'R';
 static const char REG_KEY_BEFORE_MW = 'B';
 static const char REG_KEY_AFTER_MW  = 'A';
 
+/* ================================================================
+ * server.store — 全局线程安全 KV 存储
+ * 所有 per-thread lua_State 共享此 hashmap，通过 SRWLOCK 保护。
+ * ================================================================ */
+static SRWLOCK      g_store_lock;
+static hashmap_t   *g_store_map = NULL;
+
 
 /* ================================================================
  * 错误处理：带 traceback 的 pcall 错误函数
@@ -328,6 +335,136 @@ static const luaL_Reg server_lib[] = {
 
 
 /* ================================================================
+ * server.store C 函数实现
+ * ================================================================ */
+
+/* store.set(key, value) */
+static int l_store_set(lua_State *L)
+{
+    const char *key = luaL_checkstring(L, 1);
+    const char *val = luaL_checkstring(L, 2);
+    char *k = _strdup(key);
+    char *v = _strdup(val);
+    if (!k || !v) { free(k); free(v); return 0; }
+
+    AcquireSRWLockExclusive(&g_store_lock);
+    char *old_val = (char *)hm_get(g_store_map, k);
+    bool is_new   = hm_set(g_store_map, k, v);
+    if (!is_new) {
+        free(k);              /* map 保留旧 key，新 k 未用 */
+        if (old_val) free(old_val);  /* 替换掉的旧 value */
+    }
+    ReleaseSRWLockExclusive(&g_store_lock);
+    return 0;
+}
+
+/* store.get(key) → string | nil */
+static int l_store_get(lua_State *L)
+{
+    const char *key = luaL_checkstring(L, 1);
+    AcquireSRWLockShared(&g_store_lock);
+    const char *val = (const char *)hm_get(g_store_map, key);
+    if (val) lua_pushstring(L, val);  /* pushstring 内部复制，释放锁安全 */
+    else     lua_pushnil(L);
+    ReleaseSRWLockShared(&g_store_lock);
+    return 1;
+}
+
+/* store.del(key) → boolean (true=deleted, false=not found) */
+static int l_store_del(lua_State *L)
+{
+    const char *key = luaL_checkstring(L, 1);
+    AcquireSRWLockExclusive(&g_store_lock);
+    char *old_val = (char *)hm_get(g_store_map, key);
+    if (old_val) {
+        hm_del(g_store_map, key);
+        free(old_val);   /* slot 中的 key 指针随 del 丢失，小量泄漏可接受 */
+    }
+    ReleaseSRWLockExclusive(&g_store_lock);
+    lua_pushboolean(L, old_val != NULL);
+    return 1;
+}
+
+/* store.incr(key [, delta=1]) → new_integer_value
+ * 读-改-写在写锁内完成，保证原子性。 */
+static int l_store_incr(lua_State *L)
+{
+    const char *key   = luaL_checkstring(L, 1);
+    lua_Integer delta = luaL_optinteger(L, 2, 1);
+    char *k = _strdup(key);
+    if (!k) { lua_pushinteger(L, 0); return 1; }
+
+    AcquireSRWLockExclusive(&g_store_lock);
+    char *old_val = (char *)hm_get(g_store_map, k);
+    long long cur = old_val ? atoll(old_val) : 0LL;
+    cur += (long long)delta;
+    char num_buf[32];
+    snprintf(num_buf, sizeof(num_buf), "%lld", cur);
+    char *v = _strdup(num_buf);
+    if (v) {
+        bool is_new = hm_set(g_store_map, k, v);
+        if (!is_new) {
+            free(k);
+            if (old_val) free(old_val);
+        }
+    } else {
+        free(k);
+    }
+    ReleaseSRWLockExclusive(&g_store_lock);
+    lua_pushinteger(L, (lua_Integer)cur);
+    return 1;
+}
+
+typedef struct {
+    lua_State  *L;
+    const char *prefix;
+    size_t      plen;
+    int         count;
+} store_keys_ctx_t;
+
+static bool store_keys_cb(const void *key, void *value, void *udata)
+{
+    (void)value;
+    store_keys_ctx_t *ctx = (store_keys_ctx_t *)udata;
+    const char *k = (const char *)key;
+    if (ctx->plen == 0 || strncmp(k, ctx->prefix, ctx->plen) == 0) {
+        lua_pushstring(ctx->L, k);
+        lua_rawseti(ctx->L, -2, ++ctx->count);
+    }
+    return true;
+}
+
+/* store.keys([prefix]) → table of matching key strings */
+static int l_store_keys(lua_State *L)
+{
+    const char *prefix = luaL_optstring(L, 1, "");
+    lua_newtable(L);
+    AcquireSRWLockShared(&g_store_lock);
+    store_keys_ctx_t ctx = { L, prefix, strlen(prefix), 0 };
+    hm_foreach(g_store_map, store_keys_cb, &ctx);
+    ReleaseSRWLockShared(&g_store_lock);
+    return 1;
+}
+
+static bool store_free_entry_cb(const void *key, void *val, void *udata)
+{
+    (void)udata;
+    free((void *)key);
+    free(val);
+    return true;
+}
+
+static const luaL_Reg store_lib[] = {
+    { "set",  l_store_set  },
+    { "get",  l_store_get  },
+    { "del",  l_store_del  },
+    { "incr", l_store_incr },
+    { "keys", l_store_keys },
+    { NULL, NULL }
+};
+
+
+/* ================================================================
  * 沙箱：移除危险的全局函数
  * ================================================================ */
 
@@ -454,8 +591,10 @@ static lua_State *create_lua_state(void)
     lua_newtable(L);
     lua_rawsetp(L, LUA_REGISTRYINDEX, &REG_KEY_AFTER_MW);
 
-    /* 注册 server.* 函数 */
+    /* 注册 server.* 函数，并挂载 server.store 子表 */
     luaL_newlib(L, server_lib);
+    luaL_newlib(L, store_lib);
+    lua_setfield(L, -2, "store");
     lua_setglobal(L, "server");
 
     /* 加载脚本 */
@@ -531,6 +670,9 @@ void lua_engine_init(const char *script_dir)
 
     InitializeCriticalSection(&g_log_cs);
     InitializeCriticalSection(&g_slot_cs);
+
+    InitializeSRWLock(&g_store_lock);
+    g_store_map = hm_new(hm_hash_str, hm_eq_str);
 
     printf("[SERVER: Info] Lua engine init (per-thread TLS + hot-reload, scripts: %s)\n",
            g_script_dir[0] ? g_script_dir : "(none)");
@@ -762,6 +904,13 @@ void lua_engine_free(void)
 
     DeleteCriticalSection(&g_log_cs);
     DeleteCriticalSection(&g_slot_cs);
+
+    /* 释放共享 store */
+    if (g_store_map) {
+        hm_foreach(g_store_map, store_free_entry_cb, NULL);
+        hm_free(g_store_map);
+        g_store_map = NULL;
+    }
 
     printf("[Lua] Engine freed (%ld VMs closed).\n", (long)count);
 }

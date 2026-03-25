@@ -149,21 +149,33 @@ end)
 --    POST   /test/notes       — 创建
 --    GET    /test/notes/:id   — 获取单条
 --    DELETE /test/notes/:id   — 删除
+--
+-- 注意：Lua 引擎为每个 IOCP worker 线程维护独立的 lua_State。
+-- 使用 server.store（C 侧全局线程安全 KV 存储）共享状态，
+-- 确保跨线程请求读写同一个数据集合。
 -- ============================================================
 
-local notes    = {}
-local note_seq = 0
+-- key 规范：
+--   "notes:seq"   → 自增序号（字符串化整数）
+--   "note:<id>"   → 笔记内容（纯文本）
 
 server.route("GET", "/test/notes", function(req)
-    return json_resp({ notes = notes, total = #notes })
+    local seq = tonumber(server.store.get("notes:seq")) or 0
+    local list = {}
+    for id = 1, seq do
+        local content = server.store.get("note:" .. id)
+        if content then
+            list[#list + 1] = { id = id, content = content }
+        end
+    end
+    return json_resp({ notes = list, total = #list })
 end)
 
 server.route("POST", "/test/notes", function(req)
-    note_seq = note_seq + 1
-    local body = req.body or ""
-    local note = { id = note_seq, content = body }
-    notes[#notes + 1] = note
-    return json_resp({ created = note }, 201)
+    local id      = server.store.incr("notes:seq", 1)
+    local content = req.body or ""
+    server.store.set("note:" .. id, content)
+    return json_resp({ created = { id = id, content = content } }, 201)
 end)
 
 server.route("GET", "/test/notes/:id", function(req)
@@ -172,12 +184,11 @@ server.route("GET", "/test/notes/:id", function(req)
     if not id then
         return json_resp({ error = "id must be a number" }, 400)
     end
-    for _, n in ipairs(notes) do
-        if n.id == id then
-            return json_resp({ note = n })
-        end
+    local content = server.store.get("note:" .. id)
+    if not content then
+        return json_resp({ error = "note not found" }, 404)
     end
-    return json_resp({ error = "note not found" }, 404)
+    return json_resp({ note = { id = id, content = content } })
 end)
 
 server.route("DELETE", "/test/notes/:id", function(req)
@@ -186,11 +197,8 @@ server.route("DELETE", "/test/notes/:id", function(req)
     if not id then
         return json_resp({ error = "id must be a number" }, 400)
     end
-    for i, n in ipairs(notes) do
-        if n.id == id then
-            table.remove(notes, i)
-            return json_resp({ deleted = id })
-        end
+    if not server.store.del("note:" .. id) then
+        return json_resp({ error = "note not found" }, 404)
     end
-    return json_resp({ error = "note not found" }, 404)
+    return json_resp({ deleted = id })
 end)
