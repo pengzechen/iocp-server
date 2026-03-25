@@ -38,6 +38,7 @@ add_executable(server2
     views/views_upload.c
     lib/list/list.c
     lib/hashmap/hashmap.c
+    lib/string_view/string_view.c
     ${LUA_SRC}
 )
 target_include_directories(server2 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/lib/lua-5.5.0")

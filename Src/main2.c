@@ -435,26 +435,13 @@ static long get_content_length(const char *buf)
  * 可以是 PerIoData->Buffer（小请求）或 full_buf（大 body）。
  * 函数不负责释放 http_data，由调用方处理。
  * ================================================================ */
-/* 判断请求是否要求 keep-alive */
-static int should_keep_alive(const request_t *req)
-{
-    char conn[64] = {0};
-    req_get_param(req, "Connection", conn);
-    /* 客户端明确要求关闭 */
-    if (_stricmp(conn, "close") == 0) return 0;
-    /* HTTP/1.0 默认不 keep-alive，除非显式请求 */
-    if (strcmp(req->version, "1.0") == 0)
-        return (_stricmp(conn, "keep-alive") == 0);
-    return 1;  /* HTTP/1.1 默认 keep-alive */
-}
-
 static void dispatch_http(LPPER_HANDLE_DATA PerHandleData, char *http_data)
 {
     request_t req;
     req_parse_init(&req);
     req_parse_http(&req, http_data);
 
-    int ka    = should_keep_alive(&req);
+    int ka    = req_should_keep_alive(&req);
     int after = ka ? AFTER_WRITE_READ : AFTER_WRITE_CLOSE;
 
     log_info(__FILE__, __LINE__, "%s %s", req.method, req.path);

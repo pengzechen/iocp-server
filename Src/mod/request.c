@@ -33,6 +33,7 @@
 
 #include "request.h"
 #include "gzip.h"
+#include "../lib/string_view/string_view.h"
 
 void req_parse_multi_part (request_t *request, char *boundary ) 
 {
@@ -525,19 +526,19 @@ void req_parse_http(request_t *request, char *data )
 }
 
 
-void req_get_session_str(const request_t* req, char session_str[]) // OUT 
+void req_get_session_str(const request_t *req, char session_str[]) /* OUT */
 {
-    char* temp;
-	char* data = hm_get(req->params, "Cookie");
-
-	if( data != NULL ) {
-		temp = strstr(data, "dmfsession=");
-		if( temp != NULL && strlen(temp) >= 21 ) {  //
-			*(temp + 21) = '\0';
-			strcpy(session_str, temp + 11);
-		}
-	}
-
+    char *data = hm_get(req->params, "Cookie");
+    if (!data) return;
+    string_view cookie = sv_from_cstr(data);
+    size_t pos = sv_find(cookie, SV("dmfsession="));
+    if (pos == SV_NPOS) return;
+    /* sv_find guarantees pos + 11 <= cookie.len */
+    string_view val = sv_remove_prefix(sv_slice(cookie, pos, cookie.len), 11);
+    if (val.len >= 10) {
+        memcpy(session_str, val.data, 10);
+        session_str[10] = '\0';
+    }
 }
 
 
@@ -587,6 +588,16 @@ void req_get_route_param(const request_t *req, char *key, char data[])
 	if (val) strcpy(data, val);
 }
 
+
+int req_should_keep_alive(const request_t *req)
+{
+    char conn[64] = {0};
+    req_get_param(req, "Connection", conn);
+    if (_stricmp(conn, "close") == 0) return 0;
+    if (strcmp(req->version, "1.0") == 0)
+        return (_stricmp(conn, "keep-alive") == 0);
+    return 1;  /* HTTP/1.1 默认 keep-alive */
+}
 
 void req_free(request_t *req) 
 {

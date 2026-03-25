@@ -31,6 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
+#include "../lib/string_view/string_view.h"
 
 /* ---- 精确路由 hashmap ---- */
 /* key 格式: "METHOD /path"，例如 "GET /api/users" */
@@ -54,7 +55,8 @@ static int             g_pattern_count = 0;
 /* 判断路径是否包含模式段（含 : 或 *） */
 static bool has_pattern(const char *path)
 {
-    return (strchr(path, ':') != NULL || strchr(path, '*') != NULL);
+    string_view sv = sv_from_cstr(path);
+    return sv_find_char(sv, ':') != SV_NPOS || sv_find_char(sv, '*') != SV_NPOS;
 }
 
 /* 构建 hashmap 键：METHOD + 空格 + path */
@@ -75,68 +77,59 @@ static void make_key(char *buf, size_t sz,
  */
 bool router_pattern_match(const char *pattern, const char *path, request_t *req)
 {
-    char pat[HTTP_URI_MAX];
-    char uri[HTTP_URI_MAX];
-    strncpy(pat, pattern, HTTP_URI_MAX - 1);  pat[HTTP_URI_MAX - 1] = '\0';
-    strncpy(uri, path,    HTTP_URI_MAX - 1);  uri[HTTP_URI_MAX - 1] = '\0';
+    string_view pat_rest = sv_from_cstr(pattern);
+    string_view uri_rest = sv_from_cstr(path);
 
-    char *pp = pat;
-    char *up = uri;
+    /* 去掉开头的 '/'，避免产生多余的空首段 */
+    if (sv_starts_with(pat_rest, SV("/"))) pat_rest = sv_remove_prefix(pat_rest, 1);
+    if (sv_starts_with(uri_rest, SV("/"))) uri_rest = sv_remove_prefix(uri_rest, 1);
 
-    /* 临时存捕获结果，全路径匹配确认后再写入 req */
     char param_keys[16][64]  = {{0}};
     char param_vals[16][256] = {{0}};
     int  param_cnt = 0;
 
-    while (*pp || *up)
-    {
-        /* 同步消耗 '/' */
-        if (*pp == '/') {
-            if (*up != '/') return false;
-            pp++; up++;
-            continue;
+    for (;;) {
+        string_view pseg;
+        bool p_has = sv_next_token(&pat_rest, '/', &pseg);
+        if (!p_has) {
+            /* pattern 消耗完 — uri 也必须消耗完 */
+            if (!sv_is_null(uri_rest)) return false;
+            break;
         }
 
-        /* 取 pattern 段（到下一个 '/' 或结束） */
-        char pseg[HTTP_URI_MAX] = {0};
-        int plen = 0;
-        while (*pp && *pp != '/') pseg[plen++] = *pp++;
+        /* *wildcard：在消耗 uri 段之前检测，贪婪捕获剩余路径 */
+        if (pseg.len > 0 && pseg.data[0] == '*') {
+            if (param_cnt < 16) {
+                string_view name = (pseg.len > 1)
+                                   ? sv_remove_prefix(pseg, 1)
+                                   : SV("wildcard");
+                sv_to_cstr(name, param_keys[param_cnt], sizeof(param_keys[0]));
+                if (!sv_is_null(uri_rest))
+                    sv_to_cstr(uri_rest, param_vals[param_cnt], sizeof(param_vals[0]));
+                param_cnt++;
+            }
+            break;  /* wildcard 消耗所有剩余路径 */
+        }
 
-        /* 取 path 段（到下一个 '/' 或结束） */
-        char useg[HTTP_URI_MAX] = {0};
-        int ulen = 0;
-        while (*up && *up != '/') useg[ulen++] = *up++;
+        /* 消耗一个 uri 段 */
+        string_view useg;
+        bool u_has = sv_next_token(&uri_rest, '/', &useg);
+        if (!u_has) return false;  /* uri 已耗尽但 pattern 仍有段 */
 
-        if (pseg[0] == ':') {
+        if (pseg.len > 0 && pseg.data[0] == ':') {
             /* :param — 捕获单段 */
-            if (ulen == 0) return false;   /* 段为空不匹配 */
+            if (useg.len == 0) return false;
             if (param_cnt < 16) {
-                strncpy(param_keys[param_cnt], pseg + 1, 63);
-                strncpy(param_vals[param_cnt], useg,     255);
+                sv_to_cstr(sv_remove_prefix(pseg, 1),
+                           param_keys[param_cnt], sizeof(param_keys[0]));
+                sv_to_cstr(useg, param_vals[param_cnt], sizeof(param_vals[0]));
                 param_cnt++;
             }
-        } else if (pseg[0] == '*') {
-            /* *wildcard — 贪婪匹配：useg + 剩余 up（含 '/'） */
-            const char *name = (pseg[1] ? pseg + 1 : "wildcard");
-            if (param_cnt < 16) {
-                char rest[HTTP_URI_MAX] = {0};
-                snprintf(rest, sizeof(rest), "%s%s", useg, up);
-                strncpy(param_keys[param_cnt], name, 63);
-                strncpy(param_vals[param_cnt], rest, 255);
-                param_cnt++;
-            }
-            /* 消耗 pattern 和 path 剩余部分 */
-            pp += strlen(pp);
-            up += strlen(up);
-            break;
         } else {
             /* 精确段匹配 */
-            if (strcmp(pseg, useg) != 0) return false;
+            if (!sv_equal(pseg, useg)) return false;
         }
     }
-
-    /* 两者都消耗完才算完全匹配 */
-    if (*pp != '\0' || *up != '\0') return false;
 
     /* 写入 route_params */
     if (param_cnt > 0 && req) {

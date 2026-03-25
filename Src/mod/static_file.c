@@ -15,6 +15,7 @@
 #include "static_file.h"
 #include "gzip.h"
 #include "../lib/hashmap/hashmap.h"
+#include "../lib/string_view/string_view.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -162,9 +163,10 @@ static char *sf_build_header(const char *mime, DWORD file_size, int *out_len,
 static bool sf_path_safe(const char *path)
 {
     if (!path || path[0] != '/') return false;
-    if (strstr(path, "..")) return false;
-    if (strchr(path, '\\'))  return false;
-    if (path[1] == '\0')    return false;
+    string_view sv = sv_from_cstr(path);
+    if (sv_contains(sv, SV("..")))          return false;
+    if (sv_find_char(sv, '\\') != SV_NPOS) return false;
+    if (sv.len <= 1)                        return false;
     return true;
 }
 
@@ -302,8 +304,9 @@ static void compute_etag(char etag[48], const FILETIME *mtime, DWORD file_size)
 static bool etag_matches(const char *if_none_match, const char *etag)
 {
     if (!if_none_match || !if_none_match[0] || !etag || !etag[0]) return false;
-    if (strcmp(if_none_match, "*") == 0) return true;
-    return strstr(if_none_match, etag) != NULL;
+    string_view inm = sv_from_cstr(if_none_match);
+    if (sv_equal_cstr(inm, "*")) return true;
+    return sv_contains(inm, sv_from_cstr(etag));
 }
 
 /* 构建 304 Not Modified 响应头 */

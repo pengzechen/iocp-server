@@ -132,6 +132,8 @@ void req_get_route_param(const request_t *req, char *key, char data[]);
 
 void req_get_ws_key(const request_t * req,  char ws_key[]);
 
+int  req_should_keep_alive(const request_t *req);
+
 void req_free(request_t * req);
 
 
