@@ -107,8 +107,7 @@ struct req {
 
 	int 			multi_part_num;
 	struct Multipart * multi    [ MULTI_PART_MAX_NUM];
-
-	int             accept_gzip;   /* 1 = 客户端支持 gzip 压缩 */
+	hashmap_t      *route_params;  /* 路由参数捕获（:id / *wildcard），NULL = 无 */	int             accept_gzip;   /* 1 = 客户端支持 gzip 压缩 */
 };
 
 typedef struct req request_t;
@@ -128,6 +127,8 @@ void req_get_session_str(const request_t * req,  char session_str[]);
 void req_get_param(const request_t * req, char * key, 	char data[]);
 
 void req_get_query(const request_t * req, char * key, 	char data[]);
+
+void req_get_route_param(const request_t *req, char *key, char data[]);
 
 void req_get_ws_key(const request_t * req,  char ws_key[]);
 

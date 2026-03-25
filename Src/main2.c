@@ -503,7 +503,7 @@ static void dispatch_http(LPPER_HANDLE_DATA PerHandleData, char *http_data)
     }
 
     /* ==== C 路由分发（优先匹配） ==== */
-    view_fn fn = router_find(req.path);
+    view_fn fn = router_match(req.method, req.path, &req);
     if (fn) {
         res_buf_t buf = fn(&req);
         mw_run_after(&req, &buf);

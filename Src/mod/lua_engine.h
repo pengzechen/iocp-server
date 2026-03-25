@@ -22,7 +22,7 @@ extern "C" {
 void lua_engine_init(const char *script_dir);
 
 /* Lua 路由分发：匹配则返回响应，不匹配返回 {NULL,0} */
-res_buf_t lua_route_dispatch(const request_t *req);
+res_buf_t lua_route_dispatch(request_t *req);
 
 /* Lua before 中间件链，返回 true 表示短路 */
 bool lua_mw_run_before(const request_t *req, res_buf_t *out);

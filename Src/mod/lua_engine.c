@@ -7,6 +7,7 @@
  */
 
 #include "lua_engine.h"
+#include "router.h"
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
@@ -117,6 +118,12 @@ static void push_request_table(lua_State *L, const request_t *req)
     else
         lua_pushliteral(L, "");
     lua_setfield(L, -2, "body");
+
+    /* route_params（路径参数捕获，如 :id / *wildcard） */
+    lua_newtable(L);
+    if (req->route_params)
+        hm_foreach(req->route_params, hm_to_lua_cb, L);
+    lua_setfield(L, -2, "route_params");
 }
 
 
@@ -530,7 +537,7 @@ void lua_engine_init(const char *script_dir)
 }
 
 
-res_buf_t lua_route_dispatch(const request_t *req)
+res_buf_t lua_route_dispatch(request_t *req)
 {
     res_buf_t result = {NULL, 0};
     lua_State *L = lua_engine_get();
@@ -540,16 +547,52 @@ res_buf_t lua_route_dispatch(const request_t *req)
     int errfunc = lua_gettop(L);
 
     lua_rawgetp(L, LUA_REGISTRYINDEX, &REG_KEY_ROUTES);
+    int routes_idx = lua_gettop(L);
 
-    /* 先尝试精确匹配 "GET /path" */
+    /* 1. 先尝试精确匹配 "METHOD /path" */
     lua_pushfstring(L, "%s %s", req->method, req->path);
-    lua_gettable(L, -2);
+    lua_gettable(L, routes_idx);
 
-    /* 未找到再尝试通配 "* /path" */
+    /* 2. 未找到再尝试通配 "* /path" */
     if (!lua_isfunction(L, -1)) {
         lua_pop(L, 1);
         lua_pushfstring(L, "* %s", req->path);
-        lua_gettable(L, -2);
+        lua_gettable(L, routes_idx);
+    }
+
+    /* 3. 模式路由：遍历所有包含 ':' 或 '*' 的路由尝试匹配 */
+    if (!lua_isfunction(L, -1)) {
+        lua_pop(L, 1);
+        lua_pushnil(L);  /* lua_next 第一个 key */
+        int found = 0;
+        while (lua_next(L, routes_idx) != 0) {
+            /* 栈： key 在 -2， value 在 -1 */
+            if (lua_isstring(L, -2) && lua_isfunction(L, -1)) {
+                const char *rkey = lua_tostring(L, -2);
+                if (strchr(rkey, ':') || strchr(rkey, '*')) {
+                    char kbuf[HTTP_METHOD_MAX + HTTP_URI_MAX + 2];
+                    strncpy(kbuf, rkey, sizeof(kbuf) - 1);
+                    kbuf[sizeof(kbuf) - 1] = '\0';
+                    char *sp = strchr(kbuf, ' ');
+                    if (sp) {
+                        *sp = '\0';
+                        const char *rmethod  = kbuf;
+                        const char *rpattern = sp + 1;
+                        if (strcmp(rmethod, "*") == 0 ||
+                            strcmp(rmethod, req->method) == 0) {
+                            if (router_pattern_match(rpattern, req->path, req)) {
+                                /* 匹配：将函数移到栈顶，删除 key */
+                                lua_remove(L, -2);
+                                found = 1;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            lua_pop(L, 1);  /* 弹出 value，保留 key 给 lua_next */
+        }
+        if (!found) lua_pushnil(L);
     }
 
     if (!lua_isfunction(L, -1)) {

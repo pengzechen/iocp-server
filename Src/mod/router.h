@@ -44,25 +44,44 @@ extern "C" {
 /* 初始化路由表（内部创建 hashmap） */
 void router_init(void);
 
-/* 注册单条路由：path → fn */
-void router_add(const char *path, view_fn fn);
+/*
+ * 注册单条路由。
+ *   method  — HTTP 方法字符串，如 "GET"、"POST"、"DELETE" 等。
+ *   path    — 路径字符串，支持普通路径和模式路径：
+ *              普通：  "/api/users"         → 存入 hashmap， O(1) 匹配
+ *              模式：  "/users/:id"         → :id 捕获单段参数
+ *              模式：  "/files/*path"       → *path 贪婪捕获剩余路径
+ *   fn      — 处理函数
+ */
+void router_add(const char *method, const char *path, view_fn fn);
 
 /*
- * 批量注册路由（app 方式）：
- *   fns[i] 对应 keys[i]，以 NULL 结尾。
- *   最终注册路径为 "/<app_name><keys[i]>"，如 app_name="user", keys[0]="/login"
- *   → 注册 "/user/login"
+ * 批量注册 app 路由：
+ *   fns[i] 对应 keys[i] 和 methods[i]， 以 NULL 结尾。
+ *   methods 可为 NULL，默认全部为 "GET"。
+ *   终止注册路径为 "/、app_name、keys[i]"。
  */
-void router_add_app(view_fn fns[], const char *keys[], const char *app_name);
+void router_add_app(view_fn fns[], const char *keys[],
+                    const char *methods[], const char *app_name);
 
 /*
- * 路由分发：根据 req->path 查找 view 函数并执行。
- * 找到则返回 view 的结果；找不到返回 404。
+ * 路由匹配：先精确匹配 hashmap，再尝试模式路由。
+ * 若命中模式路由，捕获的参数写入 req->route_params。
+ * 返回 view_fn 或 NULL。
  */
-res_buf_t router_dispatch(const request_t *req);
+view_fn router_match(const char *method, const char *path, request_t *req);
 
-/* 查找路由：返回 view_fn 或 NULL（不执行） */
-view_fn router_find(const char *path);
+/*
+ * 底层模式匹配函数（供 Lua 引擎复用）：
+ *   将 pattern 与 path 逐段对比，命中时将捕获参数写入 req->route_params。
+ *   返回 true = 匹配。
+ */
+bool router_pattern_match(const char *pattern, const char *path, request_t *req);
+
+/*
+ * 路由分发：内部调用 router_match，找不到返回 404。
+ */
+res_buf_t router_dispatch(request_t *req);
 
 /* 释放路由表 */
 void router_free(void);

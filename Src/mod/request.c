@@ -263,10 +263,11 @@ void req_parse_multi_part (request_t *request, char *boundary )
 
 
 void req_parse_init (request_t *request) {
-	request->query      = hm_new(hm_hash_str, hm_eq_str);
-	request->params     = hm_new(hm_hash_str, hm_eq_str);
-	request->body.body  = NULL;
-	request->body.length = 0;
+	request->query        = hm_new(hm_hash_str, hm_eq_str);
+	request->params       = hm_new(hm_hash_str, hm_eq_str);
+	request->route_params = NULL;
+	request->body.body    = NULL;
+	request->body.length  = 0;
 }
 
 
@@ -302,11 +303,11 @@ void req_parse_http(request_t *request, char *data )
 				
 		switch( state ){
 			case PARSE_START:
-				if( *p == 'G' || *p=='P'){
+				if( *p >= 'A' && *p <= 'Z' ){
 					write = 1;
 					state = PARSE_METHOD;
 				}else{
-					state = PARSE_INVALID;			//首字母不是 P G 不合法
+					state = PARSE_INVALID;			// 首字母必须是大写字母
 				}
 				break;
 			case PARSE_METHOD:
@@ -579,6 +580,14 @@ static bool free_hm_kv(const void *key, void *value, void *udata)
 }
 
 
+void req_get_route_param(const request_t *req, char *key, char data[])
+{
+	if (!req || !req->route_params || !key || !data) return;
+	char *val = (char *)hm_get(req->route_params, key);
+	if (val) strcpy(data, val);
+}
+
+
 void req_free(request_t *req) 
 {
 
@@ -586,7 +595,13 @@ void req_free(request_t *req)
 	hm_free(req->query);
 	hm_foreach(req->params, free_hm_kv, NULL);
 	hm_free(req->params);
-	
+
+	if (req->route_params) {
+		hm_foreach(req->route_params, free_hm_kv, NULL);
+		hm_free(req->route_params);
+		req->route_params = NULL;
+	}
+
 	free(req->body.body);
 	
 	int i=0;

@@ -282,15 +282,16 @@ void mw_cors(const request_t *req, res_buf_t *res)
 /* 注册所有 view 和中间件到路由表 */
 void views_register(void)
 {
-	router_add("/",        view_index);
-	router_add("/hello",   view_hello);
-	router_add("/about",   view_about);
-	router_add("/json",    view_json);
-	router_add("/login",   view_login);
-	router_add("/profile", view_profile);
-	router_add("/logout",  view_logout);
-	router_add("/wstest",  view_ws_page);
-	router_add("/upload",  view_upload);        /* GET/POST /upload */
+	router_add("GET",  "/",        view_index);
+	router_add("GET",  "/hello",   view_hello);
+	router_add("GET",  "/about",   view_about);
+	router_add("GET",  "/json",    view_json);
+	router_add("GET",  "/login",   view_login);
+	router_add("GET",  "/profile", view_profile);
+	router_add("GET",  "/logout",  view_logout);
+	router_add("GET",  "/wstest",  view_ws_page);
+	router_add("GET",  "/upload",  view_upload);
+	router_add("POST", "/upload",  view_upload);   /* 同一函数处理 GET 表单和 POST 提交 */
 
 	/* WebSocket 路由：/ws 路径绑定 echo handler */
 	ws_route_add("/ws", ws_echo_handler);
