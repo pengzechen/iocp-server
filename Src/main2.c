@@ -32,8 +32,10 @@
 #define AFTER_WRITE_READ  1      /* 写完后投递下一次 WSARecv */
 #define AFTER_WRITE_CLOSE 2      /* 写完后关闭连接 */
 #define AFTER_WRITE_CONTINUE 3   /* 继续发送下一块数据（多块/文件流） */
+#define AFTER_WRITE_DRAIN_CLOSE 4 /* 丢弃剩余入站数据再关闭（用于 413 等） */
 
 #define OP_BODY_READ     3       /* 大 body 接收中（headers 已完整，等待 body） */
+#define OP_DRAIN         4       /* 413/431 已发送，正在丢弃过大 body 直到 peer 关闭 */
 #define MAX_BODY_SIZE    (16 * 1024 * 1024)  /* POST body 最大 16 MB */
 
 /* 前向声明，允许 PER_HANDLE_DATA 提前引用 IO_NODE 指针 */
@@ -627,8 +629,37 @@ DWORD WINAPI ProcessIO(LPVOID lpParam)
                     }
                     close_client(PerHandleData);
                 }
+            } else if (PerHandleData->after_write == AFTER_WRITE_DRAIN_CLOSE) {
+                /* 413 已发送，关闭发送方向，然后投递 WSARecv 丢弃剩余 body */
+                shutdown(PerHandleData->Socket, SD_SEND);
+                PER_IO_OPERATION_DATA *rio = &PerHandleData->read_ion->data;
+                ZeroMemory(&rio->Overlapped, sizeof(OVERLAPPED));
+                rio->DataBuf.buf = rio->Buffer;
+                rio->DataBuf.len = DATA_BUFSIZE;
+                rio->Operation   = OP_DRAIN;
+                DWORD FlagsDr = 0, dwRecvDr = 0;
+                WSARecv(PerHandleData->Socket, &rio->DataBuf, 1,
+                        &dwRecvDr, &FlagsDr, &rio->Overlapped, NULL);
             } else {
                 close_client(PerHandleData);
+            }
+            continue;
+        }
+
+        /* --- 丢弃模式：将入站数据读光后关闭（OP_DRAIN）--- */
+        if (PerIoData->Operation == OP_DRAIN) {
+            /* BytesTransferred==0 表示 peer 已关闭，安全关闭 */
+            if (BytesTransferred == 0) {
+                close_client(PerHandleData);
+            } else {
+                /* 还有数据，继续丢弃 */
+                ZeroMemory(&PerIoData->Overlapped, sizeof(OVERLAPPED));
+                PerIoData->DataBuf.buf = PerIoData->Buffer;
+                PerIoData->DataBuf.len = DATA_BUFSIZE;
+                PerIoData->Operation   = OP_DRAIN;
+                DWORD FlagsDr2 = 0, dwRecvDr2 = 0;
+                WSARecv(PerHandleData->Socket, &PerIoData->DataBuf, 1,
+                        &dwRecvDr2, &FlagsDr2, &PerIoData->Overlapped, NULL);
             }
             continue;
         }
@@ -756,11 +787,11 @@ DWORD WINAPI ProcessIO(LPVOID lpParam)
             long  cl       = get_content_length(PerIoData->Buffer);
 
             if (cl > MAX_BODY_SIZE) {
-                /* 413 Content Too Large */
+                /* 413 Content Too Large：先发响应，再 drain 入站数据，避免 TCP RST 覆盖响应 */
                 static const char s413[] =
                     "HTTP/1.1 413 Content Too Large\r\n"
                     "Content-Length: 0\r\nConnection: close\r\n\r\n";
-                start_async_write(PerHandleData, AFTER_WRITE_CLOSE,
+                start_async_write(PerHandleData, AFTER_WRITE_DRAIN_CLOSE,
                                   s413, (int)(sizeof(s413) - 1));
                 continue;
             }
