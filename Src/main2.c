@@ -21,6 +21,28 @@
 #define IPV6_V6ONLY 27
 #endif
 
+/* MinGW 9.2 的 MSWSock.h 可能缺少 AcceptEx 相关声明，手动补充 */
+#ifndef WSAID_ACCEPTEX
+#define WSAID_ACCEPTEX \
+    {0xb5367df1,0xcbac,0x11cf,{0x95,0xca,0x00,0x80,0x5f,0x48,0xa1,0x92}}
+#endif
+#ifndef WSAID_GETACCEPTEXSOCKADDRS
+#define WSAID_GETACCEPTEXSOCKADDRS \
+    {0xb5367df2,0xcbac,0x11cf,{0x95,0xca,0x00,0x80,0x5f,0x48,0xa1,0x92}}
+#endif
+
+typedef BOOL (PASCAL *LPFN_ACCEPTEX_)(
+    SOCKET sListenSocket, SOCKET sAcceptSocket,
+    PVOID lpOutputBuffer, DWORD dwReceiveDataLength,
+    DWORD dwLocalAddressLength, DWORD dwRemoteAddressLength,
+    LPDWORD lpdwBytesReceived, LPOVERLAPPED lpOverlapped);
+
+typedef void (PASCAL *LPFN_GETACCEPTEXSOCKADDRS_)(
+    PVOID lpOutputBuffer, DWORD dwReceiveDataLength,
+    DWORD dwLocalAddressLength, DWORD dwRemoteAddressLength,
+    struct sockaddr **LocalSockaddr, LPINT LocalSockaddrLength,
+    struct sockaddr **RemoteSockaddr, LPINT RemoteSockaddrLength);
+
 #pragma comment(lib, "ws2_32.lib")
 
 #define PORT         8080
@@ -36,7 +58,16 @@
 
 #define OP_BODY_READ     3       /* 大 body 接收中（headers 已完整，等待 body） */
 #define OP_DRAIN         4       /* 413/431 已发送，正在丢弃过大 body 直到 peer 关闭 */
+#define OP_ACCEPT        5       /* AcceptEx 异步接入 */
+#define ACCEPT_POOL_SZ   16      /* 同时投递的 AcceptEx 数量 */
 #define MAX_BODY_SIZE    (16 * 1024 * 1024)  /* POST body 最大 16 MB */
+
+/* AcceptEx 上下文：每个预投递的 accept 操作使用一个 */
+typedef struct {
+    OVERLAPPED  Overlapped;
+    SOCKET      AcceptSocket;
+    char        AddrBuf[(sizeof(SOCKADDR_IN6) + 16) * 2];
+} ACCEPT_CONTEXT;
 
 /* 前向声明，允许 PER_HANDLE_DATA 提前引用 IO_NODE 指针 */
 struct s_IO_NODE;
@@ -186,6 +217,10 @@ static volatile LONG g_active_conn = 0;   /* 当前活跃连接数 */
 static HANDLE        g_hCompPort   = NULL;
 static SOCKET        g_sListen     = INVALID_SOCKET;
 static int           g_nWorkers    = 0;
+
+static ACCEPT_CONTEXT              g_accept_ctx[ACCEPT_POOL_SZ];
+static LPFN_ACCEPTEX_              g_pfnAcceptEx            = NULL;
+static LPFN_GETACCEPTEXSOCKADDRS_  g_pfnGetAcceptExSockaddrs = NULL;
 
 /*
  * Ctrl+C / 窗口关闭 / 系统关机 → 均由此回调响应。
@@ -536,6 +571,125 @@ SOCKET BindServerOverlapped(int nPort)
 
 
 /* ================================================================
+ * AcceptEx 辅助函数
+ * ================================================================ */
+
+/* 通过 WSAIoctl 获取 AcceptEx / GetAcceptExSockaddrs 函数指针 */
+static int load_accept_ex_funcs(SOCKET s)
+{
+    DWORD dwBytes = 0;
+
+    GUID guidAcceptEx = WSAID_ACCEPTEX;
+    if (WSAIoctl(s, SIO_GET_EXTENSION_FUNCTION_POINTER,
+                 &guidAcceptEx, sizeof(guidAcceptEx),
+                 &g_pfnAcceptEx, sizeof(g_pfnAcceptEx),
+                 &dwBytes, NULL, NULL) == SOCKET_ERROR)
+        return -1;
+
+    GUID guidGetSockaddrs = WSAID_GETACCEPTEXSOCKADDRS;
+    if (WSAIoctl(s, SIO_GET_EXTENSION_FUNCTION_POINTER,
+                 &guidGetSockaddrs, sizeof(guidGetSockaddrs),
+                 &g_pfnGetAcceptExSockaddrs, sizeof(g_pfnGetAcceptExSockaddrs),
+                 &dwBytes, NULL, NULL) == SOCKET_ERROR)
+        return -1;
+
+    return 0;
+}
+
+/* 投递一个 AcceptEx 异步操作 */
+static void post_accept(ACCEPT_CONTEXT *ctx)
+{
+    ZeroMemory(&ctx->Overlapped, sizeof(OVERLAPPED));
+    ctx->AcceptSocket = WSASocket(AF_INET6, SOCK_STREAM, 0,
+                                  NULL, 0, WSA_FLAG_OVERLAPPED);
+    if (ctx->AcceptSocket == INVALID_SOCKET) return;
+
+    DWORD dwBytes = 0;
+    BOOL ok = g_pfnAcceptEx(
+        g_sListen,
+        ctx->AcceptSocket,
+        ctx->AddrBuf,
+        0,                              /* 不在 accept 时接收数据 */
+        sizeof(SOCKADDR_IN6) + 16,
+        sizeof(SOCKADDR_IN6) + 16,
+        &dwBytes,
+        &ctx->Overlapped);
+
+    if (!ok && WSAGetLastError() != ERROR_IO_PENDING) {
+        closesocket(ctx->AcceptSocket);
+        ctx->AcceptSocket = INVALID_SOCKET;
+    }
+}
+
+/* AcceptEx 完成：初始化新连接并投递首次 WSARecv */
+static void on_accept_complete(ACCEPT_CONTEXT *ctx)
+{
+    SOCKET sClient = ctx->AcceptSocket;
+    ctx->AcceptSocket = INVALID_SOCKET;
+
+    /* 关机中：拒绝新连接，不再补投 */
+    if (g_shutdown != 0) {
+        closesocket(sClient);
+        return;
+    }
+
+    /* 补投下一个 AcceptEx（尽早补投以减少 accept 空窗） */
+    post_accept(ctx);
+
+    /* 让 accepted socket 继承 listen socket 的属性（AcceptEx 要求） */
+    setsockopt(sClient, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT,
+               (const char *)&g_sListen, sizeof(g_sListen));
+
+    InterlockedIncrement(&g_active_conn);
+
+    LPPER_HANDLE_DATA PerHandleData = handle_alloc();
+    if (!PerHandleData) {
+        closesocket(sClient);
+        InterlockedDecrement(&g_active_conn);
+        return;
+    }
+    PerHandleData->Socket = sClient;
+
+    int nodelay = 1;
+    setsockopt(sClient, IPPROTO_TCP, TCP_NODELAY,
+               (const char *)&nodelay, sizeof(nodelay));
+
+    IO_NODE *read_ion = io_alloc();
+    if (!read_ion) {
+        closesocket(sClient);
+        handle_free(PerHandleData);
+        InterlockedDecrement(&g_active_conn);
+        return;
+    }
+    IO_NODE *write_ion = io_alloc();
+    if (!write_ion) {
+        io_free(read_ion);
+        closesocket(sClient);
+        handle_free(PerHandleData);
+        InterlockedDecrement(&g_active_conn);
+        return;
+    }
+
+    PerHandleData->read_ion  = read_ion;
+    PerHandleData->write_ion = write_ion;
+
+    /* 关联到 IOCP */
+    CreateIoCompletionPort((HANDLE)sClient, g_hCompPort,
+                           (ULONG_PTR)PerHandleData, 0);
+
+    /* 投递首次 WSARecv */
+    LPPER_IO_OPERATION_DATA PerIoData = &read_ion->data;
+    PerIoData->DataBuf.buf = PerIoData->Buffer;
+    PerIoData->DataBuf.len = DATA_BUFSIZE - 1;
+    PerIoData->Operation   = OP_READ;
+
+    DWORD Flags = 0, dwRecv = 0;
+    WSARecv(sClient, &PerIoData->DataBuf, 1, &dwRecv, &Flags,
+            &PerIoData->Overlapped, NULL);
+}
+
+
+/* ================================================================
  * IOCP 完成事件处理函数（从 ProcessIO 主循环中拆分）
  * ================================================================ */
 
@@ -806,22 +960,36 @@ DWORD WINAPI ProcessIO(LPVOID lpParam)
 {
     HANDLE                  CompletionPort = (HANDLE)lpParam;
     DWORD                   BytesTransferred;
-    LPPER_HANDLE_DATA       PerHandleData;
-    LPPER_IO_OPERATION_DATA PerIoData;
+    ULONG_PTR               CompletionKey;
+    LPOVERLAPPED            lpOverlapped;
 
     while (1) {
         BOOL ok = GetQueuedCompletionStatus(
             CompletionPort,
             &BytesTransferred,
-            (PULONG_PTR)&PerHandleData,
-            (LPOVERLAPPED *)&PerIoData,
+            &CompletionKey,
+            &lpOverlapped,
             INFINITE);
 
         /* 退出信号 */
-        if (ok && PerHandleData == NULL) {
+        if (ok && CompletionKey == 0 && lpOverlapped == NULL) {
             PostQueuedCompletionStatus(g_hCompPort, 0, 0, NULL);
             return 0;
         }
+
+        /* AcceptEx 完成事件（CompletionKey == 1 是 listen socket 的标记） */
+        if (CompletionKey == 1) {
+            if (ok) {
+                ACCEPT_CONTEXT *ctx = CONTAINING_RECORD(lpOverlapped,
+                                                        ACCEPT_CONTEXT,
+                                                        Overlapped);
+                on_accept_complete(ctx);
+            }
+            continue;
+        }
+
+        LPPER_HANDLE_DATA       PerHandleData = (LPPER_HANDLE_DATA)CompletionKey;
+        LPPER_IO_OPERATION_DATA PerIoData      = (LPPER_IO_OPERATION_DATA)lpOverlapped;
 
         if (!ok || BytesTransferred == 0) {
             if (PerHandleData) close_client(PerHandleData);
@@ -894,64 +1062,32 @@ int main(void)
     g_nWorkers  = nThreads;
     SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
 
+    /* 获取 AcceptEx 函数指针 */
+    if (load_accept_ex_funcs(sListen) != 0) {
+        fprintf(stderr, "Failed to load AcceptEx functions.\n");
+        closesocket(sListen);
+        WSACleanup();
+        return 1;
+    }
+
+    /* 将 listen socket 关联到 IOCP（CompletionKey = 1 区分 accept 事件） */
+    CreateIoCompletionPort((HANDLE)sListen, CompletionPort, (ULONG_PTR)1, 0);
+
+    /* 预投递 ACCEPT_POOL_SZ 个 AcceptEx */
+    for (int i = 0; i < ACCEPT_POOL_SZ; i++)
+        post_accept(&g_accept_ctx[i]);
+
+    printf("AcceptEx pool: %d pre-posted accepts\n", ACCEPT_POOL_SZ);
+
     /* 启动 stdin 命令线程（接受 reload / status / quit 等文本命令） */
     {
         HANDLE h = CreateThread(NULL, 0, stdin_cmd_thread, NULL, 0, NULL);
         if (h) CloseHandle(h);
     }
 
-    while (g_shutdown == 0) {
-        SOCKET sClient = accept(sListen, 0, 0);
-        if (sClient == INVALID_SOCKET) {
-            if (g_shutdown != 0) break;   /* console_ctrl_handler 已关闭 sListen */
-            continue;
-        }
-
-        InterlockedIncrement(&g_active_conn);   /* 新连接，计数递增 */
-
-        LPPER_HANDLE_DATA PerHandleData = handle_alloc();
-        if (!PerHandleData) {
-            closesocket(sClient);
-            InterlockedDecrement(&g_active_conn);
-            continue;
-        }
-        PerHandleData->Socket = sClient;
-
-        int nodelay = 1;
-        setsockopt(sClient, IPPROTO_TCP, TCP_NODELAY,
-                   (const char *)&nodelay, sizeof(nodelay));
-
-        IO_NODE *read_ion = io_alloc();
-        if (!read_ion) {
-            closesocket(sClient);
-            handle_free(PerHandleData);
-            InterlockedDecrement(&g_active_conn);
-            continue;
-        }
-        IO_NODE *write_ion = io_alloc();
-        if (!write_ion) {
-            io_free(read_ion);
-            closesocket(sClient);
-            handle_free(PerHandleData);
-            InterlockedDecrement(&g_active_conn);
-            continue;
-        }
-
-        PerHandleData->read_ion  = read_ion;
-        PerHandleData->write_ion = write_ion;
-
-        LPPER_IO_OPERATION_DATA PerIoData = &read_ion->data;
-        PerIoData->DataBuf.buf = PerIoData->Buffer;
-        PerIoData->DataBuf.len = DATA_BUFSIZE - 1;  /* 留 1 字节给 '\0' */
-        PerIoData->Operation   = OP_READ;
-
-        CreateIoCompletionPort((HANDLE)sClient, CompletionPort,
-                               (ULONG_PTR)PerHandleData, 0);
-
-        DWORD Flags = 0, dwRecv = 0;
-        WSARecv(sClient, &PerIoData->DataBuf, 1, &dwRecv, &Flags,
-                &PerIoData->Overlapped, NULL);
-    }
+    /* 主线程等待关机信号 */
+    while (g_shutdown == 0)
+        Sleep(100);
 
     /* ---- 优雅 drain：等待已有连接自然结束 ---- */
     printf("[server] 已停止接受新连接，活跃连接数：%ld，等待中...\n",
