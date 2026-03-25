@@ -24,6 +24,7 @@ list(FILTER LUA_SRC EXCLUDE REGEX "(lua|luac|ltests|onelua)\\.c$")
 # server2：纯 HTTP，无 SSL，不链接 ssl/crypto
 add_executable(server2
     main2.c
+    mod/config.c
     mod/log.c
     mod/request.c
     mod/response.c

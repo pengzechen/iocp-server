@@ -15,7 +15,11 @@
 #include "mod/middleware.h"
 #include "mod/lua_engine.h"
 #include "mod/gzip.h"
+#include "mod/config.h"
 #include "views/views.h"
+
+/* 全局配置，由 main() 最先调用 config_load() 填充 */
+static server_config_t g_cfg;
 
 /* MinGW 9.2 的 ws2tcpip.h 缺少此宏，Windows SDK 固定值为 27 */
 #ifndef IPV6_V6ONLY
@@ -46,7 +50,7 @@ typedef void (PASCAL *LPFN_GETACCEPTEXSOCKADDRS_)(
 
 #pragma comment(lib, "ws2_32.lib")
 
-#define PORT         8080
+/* PORT 已移至 g_cfg.port，保留 DATA_BUFSIZE 为编译期常量（内嵌于结构体） */
 #define DATA_BUFSIZE 8192
 #define OP_READ      1
 #define OP_WRITE     2      /* WSASend overlapped 异步写 */
@@ -60,8 +64,8 @@ typedef void (PASCAL *LPFN_GETACCEPTEXSOCKADDRS_)(
 #define OP_BODY_READ     3       /* 大 body 接收中（headers 已完整，等待 body） */
 #define OP_DRAIN         4       /* 413/431 已发送，正在丢弃过大 body 直到 peer 关闭 */
 #define OP_ACCEPT        5       /* AcceptEx 异步接入 */
-#define ACCEPT_POOL_SZ   16      /* 同时投递的 AcceptEx 数量 */
-#define MAX_BODY_SIZE    (16 * 1024 * 1024)  /* POST body 最大 16 MB */
+/* ACCEPT_POOL_SZ 定义静态数组尺寸上限，实际投递数量用 g_cfg.accept_pool_size */
+#define ACCEPT_POOL_SZ   32
 
 /* AcceptEx 上下文：每个预投递的 accept 操作使用一个 */
 typedef struct {
@@ -122,7 +126,7 @@ typedef struct
 /* ================================================================
  * 对象池（自旋临界区 + 侵入式单链表，O(1) 分配/归还）
  * ================================================================ */
-#define POOL_SIZE 4096
+/* POOL_SIZE 已移至 g_cfg.conn_pool_size */
 
 /* 侵入式链表节点（必须是 wrapper 结构体的第一个成员） */
 typedef struct _POOL_NODE { struct _POOL_NODE *next; } POOL_NODE;
@@ -137,17 +141,18 @@ static IO_NODE         *g_io_head;
 
 static void pool_init(void)
 {
+    int pool_size = g_cfg.conn_pool_size;
     InitializeCriticalSectionAndSpinCount(&g_handle_cs, 400);
     InitializeCriticalSectionAndSpinCount(&g_io_cs,     400);
-    for (int i = 0; i < POOL_SIZE; i++) {
+    for (int i = 0; i < pool_size; i++) {
         HANDLE_NODE *hn  = (HANDLE_NODE *)malloc(sizeof(HANDLE_NODE));
         if (hn)  { hn->link.next  = (POOL_NODE *)g_handle_head; g_handle_head = hn; }
         IO_NODE   *ion = (IO_NODE   *)malloc(sizeof(IO_NODE));
         if (ion) { ion->link.next = (POOL_NODE *)g_io_head;     g_io_head    = ion; }
     }
     printf("Pool initialized: %d HANDLE + %d IO nodes (%.1f KB)\n",
-           POOL_SIZE, POOL_SIZE,
-           (double)(POOL_SIZE * (sizeof(HANDLE_NODE) + sizeof(IO_NODE))) / 1024.0);
+           pool_size, pool_size,
+           (double)(pool_size * (sizeof(HANDLE_NODE) + sizeof(IO_NODE))) / 1024.0);
 }
 
 static LPPER_HANDLE_DATA handle_alloc(void)
@@ -212,8 +217,6 @@ static void io_free(IO_NODE *n)
  *   CMD       : start /b bin\server2.exe
  *   服务化    : 使用 NSSM（nssm.cc）封装为 Windows Service
  * ================================================================ */
-#define DRAIN_TIMEOUT_MS 30000   /* 优雅关机最长等待时间（毫秒） */
-
 static volatile LONG g_shutdown    = 0;   /* 0=运行  1=优雅关机中  2=强制 */
 static volatile LONG g_active_conn = 0;   /* 当前活跃连接数 */
 static HANDLE        g_hCompPort   = NULL;
@@ -939,7 +942,7 @@ static void on_http_read(LPPER_HANDLE_DATA phd,
         int   hdr_len = (int)(hdr_end - pio->Buffer) + 4;
         long  cl      = get_content_length(pio->Buffer);
 
-        if (cl > MAX_BODY_SIZE) {
+        if (cl > g_cfg.max_body_size) {
             static const char s413[] =
                 "HTTP/1.1 413 Content Too Large\r\n"
                 "Content-Length: 0\r\nConnection: close\r\n\r\n";
@@ -1045,7 +1048,7 @@ DWORD WINAPI ProcessIO(LPVOID lpParam)
 }
 
 
-int main(void)
+int main(int argc, char *argv[])
 {
     /* UTF-8 控制台输出，配合 -fexec-charset=UTF-8 编译选项 */
     SetConsoleOutputCP(CP_UTF8);
@@ -1054,29 +1057,37 @@ int main(void)
     WSADATA wsd;
     WSAStartup(MAKEWORD(2, 2), &wsd);
 
+    /* argv[1] 为可选的 config.lua 路径；未传则自动在 exe 目录生成/加载 */
+    const char *cfg_path = (argc > 1) ? argv[1] : NULL;
+    config_load(&g_cfg, cfg_path);
+    config_dump(&g_cfg);
+
     pool_init();
+    log_configure(g_cfg.log_file, g_cfg.log_level);
     log_init();
     session_init();
     router_init();
     mw_init();
     ws_route_init();
-    sf_init("./www", 10);    /* 静态文件根目录，每 10 秒扫描 */
+    sf_init(g_cfg.www_root, g_cfg.static_scan_interval);
     views_register();
-    lua_engine_init("./scripts");  /* Lua 脚本目录 */
+    lua_engine_init(g_cfg.scripts_dir);
 
     HANDLE CompletionPort = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
 
     SYSTEM_INFO si;
     GetSystemInfo(&si);
-    int nThreads = (int)si.dwNumberOfProcessors * 2;
+    int nThreads = g_cfg.iocp_threads > 0
+                   ? g_cfg.iocp_threads
+                   : (int)si.dwNumberOfProcessors * 2;
     printf("Starting %d IOCP worker threads...\n", nThreads);
     for (int i = 0; i < nThreads; i++) {
         HANDLE h = CreateThread(NULL, 0, ProcessIO, CompletionPort, 0, NULL);
         if (h) CloseHandle(h);
     }
 
-    SOCKET sListen = BindServerOverlapped(PORT);
-    printf("Listening on port %d (plain HTTP)...\n", PORT);
+    SOCKET sListen = BindServerOverlapped(g_cfg.port);
+    printf("Listening on port %d (plain HTTP)...\n", g_cfg.port);
     printf("Ctrl+C = 优雅关机  |  Ctrl+C x2 = 立即退出\n");
     printf("控制台命令: reload | status | quit\n");
 
@@ -1097,11 +1108,12 @@ int main(void)
     /* 将 listen socket 关联到 IOCP（CompletionKey = 1 区分 accept 事件） */
     CreateIoCompletionPort((HANDLE)sListen, CompletionPort, (ULONG_PTR)1, 0);
 
-    /* 预投递 ACCEPT_POOL_SZ 个 AcceptEx */
-    for (int i = 0; i < ACCEPT_POOL_SZ; i++)
+    /* 预投递 g_cfg.accept_pool_size 个 AcceptEx（上限 ACCEPT_POOL_SZ=32） */
+    int n_accept = g_cfg.accept_pool_size;
+    for (int i = 0; i < n_accept; i++)
         post_accept(&g_accept_ctx[i]);
 
-    printf("AcceptEx pool: %d pre-posted accepts\n", ACCEPT_POOL_SZ);
+    printf("AcceptEx pool: %d pre-posted accepts\n", n_accept);
 
     /* 启动 stdin 命令线程（接受 reload / status / quit 等文本命令） */
     {
@@ -1117,11 +1129,12 @@ int main(void)
     printf("[server] 已停止接受新连接，活跃连接数：%ld，等待中...\n",
            (long)g_active_conn);
 
+    DWORD drain_timeout_ms = (DWORD)(g_cfg.drain_timeout_sec * 1000);
     DWORD drain_start = GetTickCount();
     while (g_active_conn > 0) {
-        if (GetTickCount() - drain_start > DRAIN_TIMEOUT_MS) {
+        if (GetTickCount() - drain_start > drain_timeout_ms) {
             printf("[server] 等待超时（%ds），剩余 %ld 个连接将被强制关闭。\n",
-                   DRAIN_TIMEOUT_MS / 1000, (long)g_active_conn);
+                   g_cfg.drain_timeout_sec, (long)g_active_conn);
             break;
         }
         Sleep(50);

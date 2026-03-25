@@ -34,6 +34,10 @@
 // 日志队列
 static list_t log_queue;
 
+/* 可配置项（在 log_init 之前由 log_configure() 设置） */
+static char g_log_file[256]  = LOG_FILE_NAME;
+static int  g_log_min_level  = LOG_LEVEL_INFO;   /* 0 = 全部记录 */
+
 
 /* ================================================================
  * 平台层：锁 + 条件变量 + 线程创建
@@ -85,7 +89,7 @@ static void log_start_thread(void)
  * ================================================================ */
 static void log_thread_loop(void)
 {
-	FILE *fp = fopen(LOG_FILE_NAME, "a");
+	FILE *fp = fopen(g_log_file, "a");
 	if (fp == NULL) return;
 
 	while (1) {
@@ -127,15 +131,28 @@ static void *log_thread_posix(void *arg)
  * 公共接口
  * ================================================================ */
 
+void log_configure(const char *file, int min_level)
+{
+	if (file && *file) {
+		strncpy(g_log_file, file, sizeof(g_log_file) - 1);
+		g_log_file[sizeof(g_log_file) - 1] = '\0';
+	}
+	if (min_level >= LOG_LEVEL_INFO && min_level <= LOG_LEVEL_ERROR)
+		g_log_min_level = min_level;
+}
+
 void log_init(void)
 {
 	list_init(&log_queue);
 	log_start_thread();
-	printf("[SERVER: Info] log init successfully...\n");
+	printf("[SERVER: Info] log init: file=%s level=%d\n", g_log_file, g_log_min_level);
 }
 
 void log_write(int level, const char *filename, int line, const char *format, ...)
 {
+	/* 级别过滤：低于最低级别的日志直接丢弃 */
+	if (level < g_log_min_level) return;
+
 	va_list args;
 	char message[1024];
 	va_start(args, format);

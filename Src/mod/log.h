@@ -65,6 +65,14 @@ typedef struct {
 extern "C" {
 #endif
 
+/*
+ * 可选：在 log_init() 之前调用，设置日志文件名和最低记录级别。
+ * 若不调用，使用 LOG_FILE_NAME 和 LOG_LEVEL_INFO 作为默认值。
+ *   min_level: LOG_LEVEL_INFO(0) / LOG_LEVEL_DEBUG(1) /
+ *              LOG_LEVEL_WARN(2) / LOG_LEVEL_ERROR(3)
+ */
+extern void log_configure(const char *file, int min_level);
+
 extern void log_init();
 
 extern void log_write(int level, const char *filename, int line, const char *format, ...);
