@@ -41,6 +41,11 @@ res_buf_t view_logout(const request_t *req);
 /* GET /wstest         WebSocket 测试页面（返回带 JS 的 HTML） */
 res_buf_t view_ws_page(const request_t *req);
 
+/* GET /upload   返回表单页面
+ * POST /upload  接收文件，保存，返回 JSON
+ * 路由器无 method 区分，内部按 req->method 分发 */
+res_buf_t view_upload(const request_t *req);
+
 /* WebSocket 回声处理函数（注册到 /ws 路径） */
 void ws_echo_handler(const char *msg, size_t msg_len,
                      char **reply, size_t *reply_len);

@@ -25,7 +25,7 @@
 // #define REQUEST_DEBUG
 
 
-#define MULTI_PART_MAX 		1024*1024	// multipart 数据大小
+#define MULTI_PART_MAX 		(16*1024*1024)	// multipart 数据大小
 #define MULTI_PART_MAX_NUM 	20			// 最大multipart 数量
 
 
@@ -36,7 +36,7 @@
 #define HTTP_PROTOCOL_MAX  5
 #define HTTP_VERSION_MAX   4
 
-#define HTTP_BODY_MAX		 	1024*1024	// body 数据大小
+#define HTTP_BODY_MAX		 	(16*1024*1024)	// body 数据大小
 //******************  HTTP协议相关 *****************
 
 //******************  HTTP解析状态机 *****************
@@ -79,7 +79,7 @@ typedef  enum _HTTP_PARSE_STATE {
 
 struct Multi_kv {
 	char 				key[32];
-	char 				data[64];
+	char 				data[256];
 };
 
 struct Multipart {

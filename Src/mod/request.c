@@ -70,24 +70,18 @@ void req_parse_multi_part (request_t *request, char *boundary )
 						state = 1;
 						break;
 					}
+					p++;  /* 跳过第二个'-'，使 case 11 从 boundary 第一个字符开始收集 */
 					state = 11;
 					mul_num++;
 				}
 				break;
 			case 11:
-				if(*p == '-'){
-					write = 0;
-				}else{
-					write = 1;
-				}
+				/* 不过滤破折号：WebKit boundary 本身就带前缀 '----'\n				 * 结束边界(boundary--)\u5728 state==90 \u5904\u7edf\u4e00\u5224\u65ad */
+				write = 1;
 				if(*p == '\r' && *(p+1) == '\n'){
 					// printf("%s\n", temp);
 					state = 90;				 // 校对 boundary
 					write = 0;
-				}
-				if(*p == '-' && *(p+1) == '-'){
-					state = 1;
-					mul_num--;
 				}
 				break;
 			case 20:
@@ -146,11 +140,11 @@ void req_parse_multi_part (request_t *request, char *boundary )
 				if(*p == '"'){
 					 /* BUG FIX: name.data[64] / filename.data[64]，防溢出 */
 					 if(name_or_filename == 1){
-						strncpy(request->multi[mul_num]->name.data, temp, 63);
-						request->multi[mul_num]->name.data[63] = '\0';
+						strncpy(request->multi[mul_num]->name.data, temp, 255);
+						request->multi[mul_num]->name.data[255] = '\0';
 					}else if(name_or_filename == 2){
-						strncpy(request->multi[mul_num]->filename.data, temp, 63);
-						request->multi[mul_num]->filename.data[63] = '\0';
+						strncpy(request->multi[mul_num]->filename.data, temp, 255);
+						request->multi[mul_num]->filename.data[255] = '\0';
 					}
 					write = 0;
 					state = 24;
@@ -189,20 +183,31 @@ void req_parse_multi_part (request_t *request, char *boundary )
 				break;
 		}
 		if(state == 90){
-			if(strcmp( temp, boundary ) != 0){
-				break;
-			} else {
+			int _blen = (int)strlen(boundary);
+			if(strcmp( temp, boundary ) == 0){
+				/* 普通 part 边界，继续解析 */
 				state = 20;
-				request->multi[mul_num] = (struct Multipart *)malloc(sizeof(struct Multipart));
-				request->multi[mul_num]->data=(char *)malloc(MULTI_PART_MAX * sizeof(char));	//  创建了内存 记得删除
-				memset(request->multi[mul_num]->data, 0, MULTI_PART_MAX);
+				request->multi[mul_num] = (struct Multipart *)calloc(1, sizeof(struct Multipart));
+				size_t part_cap = request->body.length > 0 ? (size_t)request->body.length : MULTI_PART_MAX;
+				request->multi[mul_num]->data=(char *)malloc(part_cap + 1);	//  创建了内存 记得删除
+				memset(request->multi[mul_num]->data, 0, part_cap + 1);
+				/* 记录本 part 的容量上限供写入时检查 */
 				// printf("[request] Create a Multi part\n");
+			} else if(strncmp(temp, boundary, _blen) == 0 &&
+			           temp[_blen] == '-' && temp[_blen+1] == '-') {
+			/* 终止边界 (boundary + "--")  — 解析完成
+			 * case 10 已经 mul_num++，这里回退 */
+			mul_num--;
+				state = 1;
+			} else {
+				break;	/* 不认识的边界，停止解析 */
 			}
 		}
 
 		if(write == 2){
 			/* BUG FIX: 防止 k 超过 data 缓冲区大小 */
-			if(k < MULTI_PART_MAX - 1) {
+				int _part_cap = request->body.length > 0 ? request->body.length : MULTI_PART_MAX;
+				if(k < _part_cap - 1) {
 				request->multi[mul_num]->data[k] = *p;
 				k++;
 			}
@@ -229,8 +234,18 @@ void req_parse_multi_part (request_t *request, char *boundary )
 	}
 
 	request->multi_part_num = mul_num;
-	
-#ifdef MULTI_DEBUG 
+
+	/* ---- 调试输出 ---- */
+	printf("[multipart] mul_num=%d  boundary=[%s]\n", mul_num, boundary);
+	for(int dbg = 0; dbg <= mul_num; dbg++) {
+		if(!request->multi[dbg]) { printf("  [%d] NULL\n", dbg); continue; }
+		printf("  [%d] name='%s'  filename='%s'  length=%d\n",
+			dbg,
+			request->multi[dbg]->name.data,
+			request->multi[dbg]->filename.data,
+			request->multi[dbg]->length);
+	} 
+#ifdef MULTI_DEBUG
 	printf("---------------------MULTI-DEBUG--------------------\n");
 	for(; mul_num >= 0; mul_num --){
 		
@@ -247,8 +262,10 @@ void req_parse_multi_part (request_t *request, char *boundary )
 
 
 void req_parse_init (request_t *request) {
-	request->query  = hm_new(hm_hash_str, hm_eq_str);
-	request->params = hm_new(hm_hash_str, hm_eq_str);
+	request->query      = hm_new(hm_hash_str, hm_eq_str);
+	request->params     = hm_new(hm_hash_str, hm_eq_str);
+	request->body.body  = NULL;
+	request->body.length = 0;
 }
 
 
@@ -448,15 +465,17 @@ void req_parse_http(request_t *request, char *data )
 					}
 				}
 				
-				cts = hm_get(request->params, "Content-Type");
-				if( cts != NULL) {
-					if(strstr(cts, "multipart/form-data") != NULL){
-						char *b;
-						char boundary[64];
-						b = strstr(cts, "boundary=");
-						memset(boundary, 0, 64);
-						memcpy(boundary, b+9, strlen(b) - 9);
-						req_parse_multi_part(request, boundary);
+					if (request->body.body != NULL) {
+					cts = hm_get(request->params, "Content-Type");
+					if( cts != NULL) {
+						if(strstr(cts, "multipart/form-data") != NULL){
+							char *b;
+							char boundary[64];
+							b = strstr(cts, "boundary=");
+							memset(boundary, 0, 64);
+							memcpy(boundary, b+9, strlen(b) - 9);
+							req_parse_multi_part(request, boundary);
+						}
 					}
 				}
 					
@@ -566,11 +585,9 @@ void req_free(request_t *req)
 	int i=0;
 	
 	for( ; i <= req->multi_part_num; i++) {
-		
+		if(!req->multi[i]) continue;  /* 防止 NULL 解引用导致崩溃 */
 		free(req->multi[i]->data);
-		
 		free(req->multi[i]);
-		
 	}
 }
 

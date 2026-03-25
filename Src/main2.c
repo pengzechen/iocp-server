@@ -33,6 +33,9 @@
 #define AFTER_WRITE_CLOSE 2      /* 写完后关闭连接 */
 #define AFTER_WRITE_CONTINUE 3   /* 继续发送下一块数据（多块/文件流） */
 
+#define OP_BODY_READ     3       /* 大 body 接收中（headers 已完整，等待 body） */
+#define MAX_BODY_SIZE    (16 * 1024 * 1024)  /* POST body 最大 16 MB */
+
 /* 前向声明，允许 PER_HANDLE_DATA 提前引用 IO_NODE 指针 */
 struct s_IO_NODE;
 typedef struct s_IO_NODE IO_NODE;
@@ -74,6 +77,10 @@ typedef struct
     HANDLE        hFile;           /* 大文件句柄，INVALID_HANDLE_VALUE = 未使用 */
     DWORD         file_remaining;  /* 文件剩余字节数 */
     DWORD         recv_total;      /* HTTP 请求已累积接收字节数（分包时使用） */
+    /* 大 body 接收状态（Content-Length > DATA_BUFSIZE 时使用） */
+    char         *full_buf;        /* headers+body 合并缓冲区（malloc），NULL=未使用 */
+    int           full_total;      /* full_buf 应填总字节数 */
+    int           full_received;   /* 已写入 full_buf 的字节数 */
 } PER_HANDLE_DATA, *LPPER_HANDLE_DATA;
 
 
@@ -343,8 +350,10 @@ static void start_chunked_send(LPPER_HANDLE_DATA phd,
 
 static void close_client(LPPER_HANDLE_DATA phd)
 {
+    /* 清理大 body 接收缓冲区 */
+    if (phd->full_buf)  { free(phd->full_buf);  phd->full_buf  = NULL; }
     /* 清理多块发送 / 文件流资源 */
-    if (phd->send_buf)  { free(phd->send_buf); phd->send_buf = NULL; }
+    if (phd->send_buf)  { free(phd->send_buf);  phd->send_buf  = NULL; }
     if (phd->hFile != INVALID_HANDLE_VALUE) {
         CloseHandle(phd->hFile);
         phd->hFile = INVALID_HANDLE_VALUE;
@@ -356,6 +365,146 @@ static void close_client(LPPER_HANDLE_DATA phd)
     if (phd->write_ion) io_free(phd->write_ion);
     handle_free(phd);
     InterlockedDecrement(&g_active_conn);   /* 连接关闭，计数递减 */
+}
+
+
+/* ================================================================
+ * get_content_length — 从原始 HTTP 头文本中提取 Content-Length 值
+ * 大小写不敏感（Windows _strnicmp）
+ * ================================================================ */
+static long get_content_length(const char *buf)
+{
+    const char *p = buf;
+    while (*p) {
+        if (_strnicmp(p, "content-length:", 15) == 0) {
+            p += 15;
+            while (*p == ' ' || *p == '\t') p++;
+            return atol(p);
+        }
+        /* 跳到下一行 */
+        while (*p && *p != '\n') p++;
+        if (*p) p++;
+    }
+    return 0;
+}
+
+
+/* ================================================================
+ * dispatch_http — HTTP 请求完整后的路由分发
+ *
+ * http_data 指向包含完整请求（headers + body）的缓冲区，
+ * 可以是 PerIoData->Buffer（小请求）或 full_buf（大 body）。
+ * 函数不负责释放 http_data，由调用方处理。
+ * ================================================================ */
+static void dispatch_http(LPPER_HANDLE_DATA PerHandleData, char *http_data)
+{
+    request_t req;
+    req_parse_init(&req);
+    req_parse_http(&req, http_data);
+
+    log_info(__FILE__, __LINE__, "%s %s", req.method, req.path);
+
+    /* ==== WebSocket 升级检测 ==== */
+    if (ws_is_upgrade(&req)) {
+        ws_handler_fn handler = ws_route_find(req.path);
+        if (handler) {
+            char ws_key[128] = {0};
+            req_get_ws_key(&req, ws_key);
+            res_buf_t accept = ws_build_accept(ws_key);
+
+            PerHandleData->is_websocket = 1;
+            PerHandleData->ws_handler   = handler;
+
+            start_async_write(PerHandleData, AFTER_WRITE_READ,
+                              accept.data, (int)accept.size);
+            free(accept.data);
+            req_free(&req);
+            return;
+        }
+    }
+
+    /* ==== C before 中间件 ==== */
+    {
+        res_buf_t mw_out = {0};
+        if (mw_run_before(&req, &mw_out)) {
+            start_async_write(PerHandleData, AFTER_WRITE_CLOSE,
+                              mw_out.data, (int)mw_out.size);
+            free(mw_out.data);
+            req_free(&req);
+            return;
+        }
+    }
+
+    /* ==== Lua before 中间件 ==== */
+    {
+        res_buf_t mw_out = {0};
+        if (lua_mw_run_before(&req, &mw_out)) {
+            start_async_write(PerHandleData, AFTER_WRITE_CLOSE,
+                              mw_out.data, (int)mw_out.size);
+            free(mw_out.data);
+            req_free(&req);
+            return;
+        }
+    }
+
+    /* ==== C 路由分发（优先匹配） ==== */
+    view_fn fn = router_find(req.path);
+    if (fn) {
+        res_buf_t buf = fn(&req);
+        mw_run_after(&req, &buf);
+        lua_mw_run_after(&req, &buf);
+        start_async_write(PerHandleData, AFTER_WRITE_CLOSE,
+                          buf.data, (int)buf.size);
+        free(buf.data);
+        req_free(&req);
+        return;
+    }
+
+    /* ==== Lua 路由分发 ==== */
+    {
+        res_buf_t buf = lua_route_dispatch(&req);
+        if (buf.data) {
+            mw_run_after(&req, &buf);
+            lua_mw_run_after(&req, &buf);
+            start_async_write(PerHandleData, AFTER_WRITE_CLOSE,
+                              buf.data, (int)buf.size);
+            free(buf.data);
+            req_free(&req);
+            return;
+        }
+    }
+
+    /* ==== 静态文件服务 ==== */
+    sf_result_t fr = sf_serve(req.path);
+    if (fr.found) {
+        if (fr.is_large) {
+            start_chunked_send(PerHandleData,
+                               fr.header, fr.header_len,
+                               fr.hFile, fr.file_size);
+        } else {
+            int total = fr.header_len + fr.body_len;
+            char *combined = (char *)malloc(total);
+            if (combined) {
+                memcpy(combined, fr.header, fr.header_len);
+                memcpy(combined + fr.header_len, fr.body, fr.body_len);
+                start_chunked_send(PerHandleData, combined, total,
+                                   INVALID_HANDLE_VALUE, 0);
+            }
+            free(fr.header);
+            free(fr.body);
+        }
+        req_free(&req);
+        return;
+    }
+
+    /* ==== 404 ==== */
+    {
+        res_buf_t buf = res_build_404();
+        start_async_write(PerHandleData, AFTER_WRITE_CLOSE,
+                          buf.data, (int)buf.size);
+        free(buf.data);
+    }
+    req_free(&req);
 }
 
 
@@ -484,6 +633,34 @@ DWORD WINAPI ProcessIO(LPVOID lpParam)
             continue;
         }
 
+        /* --- 大 body 接收中（OP_BODY_READ）--- */
+        if (PerIoData->Operation == OP_BODY_READ) {
+            PerHandleData->full_received += (int)BytesTransferred;
+            if (PerHandleData->full_received < PerHandleData->full_total) {
+                /* body 还未全部到齐，继续读：每次最多投递 DATA_BUFSIZE 避免锁大块非分页池 */
+                PER_IO_OPERATION_DATA *rio = &PerHandleData->read_ion->data;
+                ZeroMemory(&rio->Overlapped, sizeof(OVERLAPPED));
+                int remaining = PerHandleData->full_total - PerHandleData->full_received;
+                int chunk     = (remaining < DATA_BUFSIZE) ? remaining : DATA_BUFSIZE;
+                rio->DataBuf.buf = PerHandleData->full_buf + PerHandleData->full_received;
+                rio->DataBuf.len = (DWORD)chunk;
+                rio->Operation   = OP_BODY_READ;
+                DWORD FlagsB = 0, dwRecvB = 0;
+                WSARecv(PerHandleData->Socket, &rio->DataBuf, 1,
+                        &dwRecvB, &FlagsB, &rio->Overlapped, NULL);
+            } else {
+                /* 全部 body 到齐，分发 */
+                char *full = PerHandleData->full_buf;
+                full[PerHandleData->full_total] = '\0';
+                PerHandleData->full_buf      = NULL;
+                PerHandleData->full_total    = 0;
+                PerHandleData->full_received = 0;
+                dispatch_http(PerHandleData, full);
+                free(full);
+            }
+            continue;
+        }
+
         /* --- 读操作完成（OP_READ）--- */
         /* 计算本次累积总字节（支持分包追加读） */
         DWORD total_recv = PerHandleData->recv_total + BytesTransferred;
@@ -569,122 +746,53 @@ DWORD WINAPI ProcessIO(LPVOID lpParam)
                     &dwRecv, &Flags, &PerIoData->Overlapped, NULL);
             continue;
         }
-        /* 请求完整，重置分包计数 */
+        /* 请求头完整，重置分包计数 */
         PerHandleData->recv_total = 0;
 
-        /* 解析 HTTP 请求 */
-        request_t req;
-        req_parse_init(&req);
-        req_parse_http(&req, PerIoData->Buffer);
-
-        log_info(__FILE__, __LINE__, "%s %s", req.method, req.path);
-
-        /* ==== WebSocket 升级检测 ==== */
-        if (ws_is_upgrade(&req)) {
-            ws_handler_fn handler = ws_route_find(req.path);
-            if (handler) {
-                char ws_key[128] = {0};
-                req_get_ws_key(&req, ws_key);
-                res_buf_t accept = ws_build_accept(ws_key);
-
-                PerHandleData->is_websocket = 1;
-                PerHandleData->ws_handler   = handler;
-
-                /* 发送 101，写完后投递下一次 WSARecv（长连接） */
-                start_async_write(PerHandleData, AFTER_WRITE_READ,
-                                  accept.data, (int)accept.size);
-                free(accept.data);
-                req_free(&req);
-                continue;
-            }
-        }
-
-        /* ==== C before 中间件 ==== */
+        /* 检查 Content-Length：如果有大 body，切换到 OP_BODY_READ 模式 */
         {
-            res_buf_t mw_out = {0};
-            if (mw_run_before(&req, &mw_out)) {
+            char *hdr_end  = strstr(PerIoData->Buffer, "\r\n\r\n");
+            int   hdr_len  = (int)(hdr_end - PerIoData->Buffer) + 4;
+            long  cl       = get_content_length(PerIoData->Buffer);
+
+            if (cl > MAX_BODY_SIZE) {
+                /* 413 Content Too Large */
+                static const char s413[] =
+                    "HTTP/1.1 413 Content Too Large\r\n"
+                    "Content-Length: 0\r\nConnection: close\r\n\r\n";
                 start_async_write(PerHandleData, AFTER_WRITE_CLOSE,
-                                  mw_out.data, (int)mw_out.size);
-                free(mw_out.data);
-                req_free(&req);
+                                  s413, (int)(sizeof(s413) - 1));
+                continue;
+            }
+
+            int body_in_buf = (int)total_recv - hdr_len;
+            if (cl > 0 && body_in_buf < (int)cl) {
+                /* body 不完整，分配大缓冲区继续读 */
+                int   full_sz = hdr_len + (int)cl;
+                char *full    = (char *)malloc((size_t)full_sz + 1);
+                if (!full) { close_client(PerHandleData); continue; }
+                memcpy(full, PerIoData->Buffer, (size_t)total_recv);
+
+                PerHandleData->full_buf      = full;
+                PerHandleData->full_total    = full_sz;
+                PerHandleData->full_received = (int)total_recv;
+
+                PER_IO_OPERATION_DATA *rio = &PerHandleData->read_ion->data;
+                ZeroMemory(&rio->Overlapped, sizeof(OVERLAPPED));
+                int remaining0 = full_sz - (int)total_recv;
+                int chunk0     = (remaining0 < DATA_BUFSIZE) ? remaining0 : DATA_BUFSIZE;
+                rio->DataBuf.buf = full + (int)total_recv;
+                rio->DataBuf.len = (DWORD)chunk0;
+                rio->Operation   = OP_BODY_READ;
+                DWORD FlagsB = 0, dwRecvB = 0;
+                WSARecv(PerHandleData->Socket, &rio->DataBuf, 1,
+                        &dwRecvB, &FlagsB, &rio->Overlapped, NULL);
                 continue;
             }
         }
 
-        /* ==== Lua before 中间件 ==== */
-        {
-            res_buf_t mw_out = {0};
-            if (lua_mw_run_before(&req, &mw_out)) {
-                start_async_write(PerHandleData, AFTER_WRITE_CLOSE,
-                                  mw_out.data, (int)mw_out.size);
-                free(mw_out.data);
-                req_free(&req);
-                continue;
-            }
-        }
-
-        /* ==== C 路由分发（优先匹配） ==== */
-        view_fn fn = router_find(req.path);
-        if (fn) {
-            res_buf_t buf = fn(&req);
-            mw_run_after(&req, &buf);
-            lua_mw_run_after(&req, &buf);
-            start_async_write(PerHandleData, AFTER_WRITE_CLOSE,
-                              buf.data, (int)buf.size);
-            free(buf.data);
-            req_free(&req);
-            continue;
-        }
-
-        /* ==== Lua 路由分发 ==== */
-        {
-            res_buf_t buf = lua_route_dispatch(&req);
-            if (buf.data) {
-                mw_run_after(&req, &buf);
-                lua_mw_run_after(&req, &buf);
-                start_async_write(PerHandleData, AFTER_WRITE_CLOSE,
-                                  buf.data, (int)buf.size);
-                free(buf.data);
-                req_free(&req);
-                continue;
-            }
-        }
-
-        /* ==== 静态文件服务 ==== */
-        sf_result_t fr = sf_serve(req.path);
-        if (fr.found) {
-            if (fr.is_large) {
-                /* 大文件：header 交给 chunked_send，hFile 流式读取 */
-                start_chunked_send(PerHandleData,
-                                   fr.header, fr.header_len,
-                                   fr.hFile, fr.file_size);
-                /* header 和 hFile 的所有权已转移，不要再 free */
-            } else {
-                /* 小文件：合并 header+body 为一个缓冲区 */
-                int total = fr.header_len + fr.body_len;
-                char *combined = (char *)malloc(total);
-                if (combined) {
-                    memcpy(combined, fr.header, fr.header_len);
-                    memcpy(combined + fr.header_len, fr.body, fr.body_len);
-                    start_chunked_send(PerHandleData,
-                                       combined, total,
-                                       INVALID_HANDLE_VALUE, 0);
-                }
-                free(fr.header);
-                free(fr.body);
-            }
-            req_free(&req);
-            continue;
-        }
-
-        /* ==== 404 ==== */
-        {
-            res_buf_t buf = res_build_404();
-            start_async_write(PerHandleData, AFTER_WRITE_CLOSE,
-                              buf.data, (int)buf.size);
-            free(buf.data);
-        }
-        req_free(&req);
+        /* body 完整（或无 body），直接分发 */
+        dispatch_http(PerHandleData, PerIoData->Buffer);
     }
     return 0;
 }

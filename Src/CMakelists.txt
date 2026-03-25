@@ -34,6 +34,7 @@ add_executable(server2
     mod/middleware.c
     mod/lua_engine.c
     views/views.c
+    views/views_upload.c
     lib/list/list.c
     lib/hashmap/hashmap.c
     ${LUA_SRC}

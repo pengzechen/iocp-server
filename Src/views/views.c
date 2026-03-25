@@ -290,6 +290,7 @@ void views_register(void)
 	router_add("/profile", view_profile);
 	router_add("/logout",  view_logout);
 	router_add("/wstest",  view_ws_page);
+	router_add("/upload",  view_upload);        /* GET/POST /upload */
 
 	/* WebSocket 路由：/ws 路径绑定 echo handler */
 	ws_route_add("/ws", ws_echo_handler);
@@ -298,5 +299,5 @@ void views_register(void)
 	// mw_use(mw_request_log);      /* 全局 before: 请求日志 */
 	mw_use_after(mw_cors);       /* 全局 after:  CORS 头 */
 
-	printf("[SERVER: Info] %d views + %d ws routes + 2 middlewares registered.\n", 8, 1);
+	printf("[SERVER: Info] %d views + %d ws routes + 2 middlewares registered.\n", 10, 1);
 }
