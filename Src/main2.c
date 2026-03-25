@@ -535,6 +535,273 @@ SOCKET BindServerOverlapped(int nPort)
 }
 
 
+/* ================================================================
+ * IOCP 完成事件处理函数（从 ProcessIO 主循环中拆分）
+ * ================================================================ */
+
+/* 写操作完成：根据 after_write 决定后续动作 */
+static void on_write_complete(LPPER_HANDLE_DATA phd,
+                              LPPER_IO_OPERATION_DATA pio,
+                              DWORD bytes)
+{
+    (void)pio; (void)bytes;
+
+    if (phd->after_write == AFTER_WRITE_READ) {
+        PER_IO_OPERATION_DATA *rio = &phd->read_ion->data;
+        RESET_IO_FOR_RECV(rio);
+        DWORD Flags = 0, dwRecv = 0;
+        WSARecv(phd->Socket, &rio->DataBuf, 1,
+                &dwRecv, &Flags, &rio->Overlapped, NULL);
+        return;
+    }
+
+    if (phd->after_write == AFTER_WRITE_CONTINUE) {
+        PER_IO_OPERATION_DATA *wio = &phd->write_ion->data;
+
+        /* 阶段1：send_buf 中还有剩余数据 */
+        if (phd->send_offset < phd->send_total) {
+            int remain = phd->send_total - phd->send_offset;
+            int chunk  = (remain < DATA_BUFSIZE) ? remain : DATA_BUFSIZE;
+            memcpy(wio->Buffer, phd->send_buf + phd->send_offset, chunk);
+            phd->send_offset += chunk;
+
+            ZeroMemory(&wio->Overlapped, sizeof(OVERLAPPED));
+            wio->DataBuf.buf = wio->Buffer;
+            wio->DataBuf.len = (ULONG)chunk;
+            wio->Operation   = OP_WRITE;
+            DWORD dwSent = 0;
+            WSASend(phd->Socket, &wio->DataBuf, 1,
+                    &dwSent, 0, &wio->Overlapped, NULL);
+            return;
+        }
+        /* 阶段2：从文件读取下一块 */
+        if (phd->hFile != INVALID_HANDLE_VALUE && phd->file_remaining > 0) {
+            DWORD to_read = (phd->file_remaining < DATA_BUFSIZE)
+                            ? phd->file_remaining : DATA_BUFSIZE;
+            DWORD bytesRead = 0;
+            ReadFile(phd->hFile, wio->Buffer, to_read, &bytesRead, NULL);
+
+            if (bytesRead > 0) {
+                phd->file_remaining -= bytesRead;
+                ZeroMemory(&wio->Overlapped, sizeof(OVERLAPPED));
+                wio->DataBuf.buf = wio->Buffer;
+                wio->DataBuf.len = (ULONG)bytesRead;
+                wio->Operation   = OP_WRITE;
+                DWORD dwSent = 0;
+                WSASend(phd->Socket, &wio->DataBuf, 1,
+                        &dwSent, 0, &wio->Overlapped, NULL);
+            } else {
+                close_client(phd);
+            }
+            return;
+        }
+        /* 阶段3：全部发送完毕 */
+        if (phd->send_buf) { free(phd->send_buf); phd->send_buf = NULL; }
+        if (phd->hFile != INVALID_HANDLE_VALUE) {
+            CloseHandle(phd->hFile);
+            phd->hFile = INVALID_HANDLE_VALUE;
+        }
+        close_client(phd);
+        return;
+    }
+
+    if (phd->after_write == AFTER_WRITE_DRAIN_CLOSE) {
+        /* 413 已发送，关闭发送方向，然后投递 WSARecv 丢弃剩余 body */
+        shutdown(phd->Socket, SD_SEND);
+        PER_IO_OPERATION_DATA *rio = &phd->read_ion->data;
+        ZeroMemory(&rio->Overlapped, sizeof(OVERLAPPED));
+        rio->DataBuf.buf = rio->Buffer;
+        rio->DataBuf.len = DATA_BUFSIZE;
+        rio->Operation   = OP_DRAIN;
+        DWORD FlagsDr = 0, dwRecvDr = 0;
+        WSARecv(phd->Socket, &rio->DataBuf, 1,
+                &dwRecvDr, &FlagsDr, &rio->Overlapped, NULL);
+        return;
+    }
+
+    /* AFTER_WRITE_CLOSE 或未知值 */
+    close_client(phd);
+}
+
+/* 丢弃模式：将入站数据读光后关闭 */
+static void on_drain(LPPER_HANDLE_DATA phd,
+                     LPPER_IO_OPERATION_DATA pio,
+                     DWORD bytes)
+{
+    if (bytes == 0) {
+        close_client(phd);
+        return;
+    }
+    /* 还有数据，继续丢弃 */
+    ZeroMemory(&pio->Overlapped, sizeof(OVERLAPPED));
+    pio->DataBuf.buf = pio->Buffer;
+    pio->DataBuf.len = DATA_BUFSIZE;
+    pio->Operation   = OP_DRAIN;
+    DWORD Flags = 0, dwRecv = 0;
+    WSARecv(phd->Socket, &pio->DataBuf, 1,
+            &dwRecv, &Flags, &pio->Overlapped, NULL);
+}
+
+/* 大 body 接收中：分块读取直到全部到齐 */
+static void on_body_read(LPPER_HANDLE_DATA phd,
+                         LPPER_IO_OPERATION_DATA pio,
+                         DWORD bytes)
+{
+    (void)pio;
+    phd->full_received += (int)bytes;
+
+    if (phd->full_received < phd->full_total) {
+        PER_IO_OPERATION_DATA *rio = &phd->read_ion->data;
+        ZeroMemory(&rio->Overlapped, sizeof(OVERLAPPED));
+        int remaining = phd->full_total - phd->full_received;
+        int chunk     = (remaining < DATA_BUFSIZE) ? remaining : DATA_BUFSIZE;
+        rio->DataBuf.buf = phd->full_buf + phd->full_received;
+        rio->DataBuf.len = (DWORD)chunk;
+        rio->Operation   = OP_BODY_READ;
+        DWORD Flags = 0, dwRecv = 0;
+        WSARecv(phd->Socket, &rio->DataBuf, 1,
+                &dwRecv, &Flags, &rio->Overlapped, NULL);
+        return;
+    }
+
+    /* 全部 body 到齐，分发 */
+    char *full = phd->full_buf;
+    full[phd->full_total] = '\0';
+    phd->full_buf      = NULL;
+    phd->full_total    = 0;
+    phd->full_received = 0;
+    dispatch_http(phd, full);
+    free(full);
+}
+
+/* WebSocket 帧处理 */
+static void on_ws_frame(LPPER_HANDLE_DATA phd,
+                        LPPER_IO_OPERATION_DATA pio,
+                        DWORD bytes)
+{
+    ws_frame_t frame;
+    int rc = ws_parse_frame((unsigned char *)pio->Buffer, bytes, &frame);
+    if (rc != 0) {
+        close_client(phd);
+        return;
+    }
+
+    if (frame.opcode == WS_OP_CLOSE) {
+        ws_buf_t cf = ws_build_close();
+        start_async_write(phd, AFTER_WRITE_CLOSE, cf.data, (int)cf.size);
+        free(cf.data);
+        free(frame.payload);
+        return;
+    }
+
+    if (frame.opcode == WS_OP_PING) {
+        ws_buf_t pong = ws_build_pong(frame.payload, frame.payload_len);
+        start_async_write(phd, AFTER_WRITE_READ, pong.data, (int)pong.size);
+        free(pong.data);
+        free(frame.payload);
+        return;
+    }
+
+    /* 文本/二进制消息 → 调用用户回调 */
+    if (phd->ws_handler && frame.payload) {
+        char *reply = NULL;
+        size_t reply_len = 0;
+        phd->ws_handler((const char *)frame.payload, frame.payload_len,
+                        &reply, &reply_len);
+
+        if (reply && reply_len > 0) {
+            ws_buf_t tf = ws_build_text(reply, reply_len);
+            start_async_write(phd, AFTER_WRITE_READ, tf.data, (int)tf.size);
+            free(tf.data);
+        } else {
+            RESET_IO_FOR_RECV(pio);
+            DWORD Flags = 0, dwRecv = 0;
+            WSARecv(phd->Socket, &pio->DataBuf, 1,
+                    &dwRecv, &Flags, &pio->Overlapped, NULL);
+        }
+        free(reply);
+    } else {
+        RESET_IO_FOR_RECV(pio);
+        DWORD Flags = 0, dwRecv = 0;
+        WSARecv(phd->Socket, &pio->DataBuf, 1,
+                &dwRecv, &Flags, &pio->Overlapped, NULL);
+    }
+    free(frame.payload);
+}
+
+/* HTTP 读完成：分包追加、Content-Length 校验、大 body 切换、dispatch */
+static void on_http_read(LPPER_HANDLE_DATA phd,
+                         LPPER_IO_OPERATION_DATA pio,
+                         DWORD bytes)
+{
+    DWORD total_recv = phd->recv_total + bytes;
+    pio->Buffer[total_recv] = '\0';
+
+    /* 判断是否收到完整的 HTTP 请求（含 \r\n\r\n） */
+    if (!strstr(pio->Buffer, "\r\n\r\n")) {
+        if (total_recv >= DATA_BUFSIZE - 1) {
+            close_client(phd);
+            return;
+        }
+        phd->recv_total = total_recv;
+        ZeroMemory(&pio->Overlapped, sizeof(OVERLAPPED));
+        pio->DataBuf.buf = pio->Buffer + total_recv;
+        pio->DataBuf.len = DATA_BUFSIZE - 1 - total_recv;
+        pio->Operation   = OP_READ;
+        DWORD Flags = 0, dwRecv = 0;
+        WSARecv(phd->Socket, &pio->DataBuf, 1,
+                &dwRecv, &Flags, &pio->Overlapped, NULL);
+        return;
+    }
+    phd->recv_total = 0;
+
+    /* 检查 Content-Length：如果有大 body，切换到 OP_BODY_READ 模式 */
+    {
+        char *hdr_end = strstr(pio->Buffer, "\r\n\r\n");
+        int   hdr_len = (int)(hdr_end - pio->Buffer) + 4;
+        long  cl      = get_content_length(pio->Buffer);
+
+        if (cl > MAX_BODY_SIZE) {
+            static const char s413[] =
+                "HTTP/1.1 413 Content Too Large\r\n"
+                "Content-Length: 0\r\nConnection: close\r\n\r\n";
+            start_async_write(phd, AFTER_WRITE_DRAIN_CLOSE,
+                              s413, (int)(sizeof(s413) - 1));
+            return;
+        }
+
+        int body_in_buf = (int)total_recv - hdr_len;
+        if (cl > 0 && body_in_buf < (int)cl) {
+            int   full_sz = hdr_len + (int)cl;
+            char *full    = (char *)malloc((size_t)full_sz + 1);
+            if (!full) { close_client(phd); return; }
+            memcpy(full, pio->Buffer, (size_t)total_recv);
+
+            phd->full_buf      = full;
+            phd->full_total    = full_sz;
+            phd->full_received = (int)total_recv;
+
+            PER_IO_OPERATION_DATA *rio = &phd->read_ion->data;
+            ZeroMemory(&rio->Overlapped, sizeof(OVERLAPPED));
+            int remaining0 = full_sz - (int)total_recv;
+            int chunk0     = (remaining0 < DATA_BUFSIZE) ? remaining0 : DATA_BUFSIZE;
+            rio->DataBuf.buf = full + (int)total_recv;
+            rio->DataBuf.len = (DWORD)chunk0;
+            rio->Operation   = OP_BODY_READ;
+            DWORD Flags = 0, dwRecv = 0;
+            WSARecv(phd->Socket, &rio->DataBuf, 1,
+                    &dwRecv, &Flags, &rio->Overlapped, NULL);
+            return;
+        }
+    }
+
+    dispatch_http(phd, pio->Buffer);
+}
+
+
+/* ================================================================
+ * ProcessIO — IOCP 工作线程主循环（dispatch 骨架）
+ * ================================================================ */
 DWORD WINAPI ProcessIO(LPVOID lpParam)
 {
     HANDLE                  CompletionPort = (HANDLE)lpParam;
@@ -550,9 +817,8 @@ DWORD WINAPI ProcessIO(LPVOID lpParam)
             (LPOVERLAPPED *)&PerIoData,
             INFINITE);
 
-        /* 主线程通过 PostQueuedCompletionStatus(port,0,NULL,NULL) 发来的退出信号 */
+        /* 退出信号 */
         if (ok && PerHandleData == NULL) {
-            /* 链式传递给下一个工作线程，然后本线程退出 */
             PostQueuedCompletionStatus(g_hCompPort, 0, 0, NULL);
             return 0;
         }
@@ -562,268 +828,26 @@ DWORD WINAPI ProcessIO(LPVOID lpParam)
             continue;
         }
 
-        /* --- 写操作完成（OP_WRITE）--- */
-        if (PerIoData->Operation == OP_WRITE) {
-            if (PerHandleData->after_write == AFTER_WRITE_READ) {
-                PER_IO_OPERATION_DATA *rio = &PerHandleData->read_ion->data;
-                RESET_IO_FOR_RECV(rio);
-                DWORD Flags = 0, dwRecv = 0;
-                WSARecv(PerHandleData->Socket, &rio->DataBuf, 1,
-                        &dwRecv, &Flags, &rio->Overlapped, NULL);
-            } else if (PerHandleData->after_write == AFTER_WRITE_CONTINUE) {
-                /* ---- 多块发送/文件流 ---- */
-                PER_IO_OPERATION_DATA *wio = &PerHandleData->write_ion->data;
-
-                /* 阶段1：send_buf 中还有剩余数据 */
-                if (PerHandleData->send_offset < PerHandleData->send_total) {
-                    int remain = PerHandleData->send_total - PerHandleData->send_offset;
-                    int chunk  = (remain < DATA_BUFSIZE) ? remain : DATA_BUFSIZE;
-                    memcpy(wio->Buffer,
-                           PerHandleData->send_buf + PerHandleData->send_offset,
-                           chunk);
-                    PerHandleData->send_offset += chunk;
-
-                    ZeroMemory(&wio->Overlapped, sizeof(OVERLAPPED));
-                    wio->DataBuf.buf = wio->Buffer;
-                    wio->DataBuf.len = (ULONG)chunk;
-                    wio->Operation   = OP_WRITE;
-                    /* after_write 保持 AFTER_WRITE_CONTINUE */
-                    DWORD dwSent = 0;
-                    WSASend(PerHandleData->Socket, &wio->DataBuf, 1,
-                            &dwSent, 0, &wio->Overlapped, NULL);
-                }
-                /* 阶段2：从文件读取下一块 */
-                else if (PerHandleData->hFile != INVALID_HANDLE_VALUE
-                         && PerHandleData->file_remaining > 0) {
-                    DWORD to_read = (PerHandleData->file_remaining < DATA_BUFSIZE)
-                                    ? PerHandleData->file_remaining
-                                    : DATA_BUFSIZE;
-                    DWORD bytesRead = 0;
-                    ReadFile(PerHandleData->hFile, wio->Buffer,
-                             to_read, &bytesRead, NULL);
-
-                    if (bytesRead > 0) {
-                        PerHandleData->file_remaining -= bytesRead;
-
-                        ZeroMemory(&wio->Overlapped, sizeof(OVERLAPPED));
-                        wio->DataBuf.buf = wio->Buffer;
-                        wio->DataBuf.len = (ULONG)bytesRead;
-                        wio->Operation   = OP_WRITE;
-                        DWORD dwSent = 0;
-                        WSASend(PerHandleData->Socket, &wio->DataBuf, 1,
-                                &dwSent, 0, &wio->Overlapped, NULL);
-                    } else {
-                        /* 读取失败，关闭 */
-                        close_client(PerHandleData);
-                    }
-                }
-                /* 阶段3：全部发送完毕 */
-                else {
-                    if (PerHandleData->send_buf) {
-                        free(PerHandleData->send_buf);
-                        PerHandleData->send_buf = NULL;
-                    }
-                    if (PerHandleData->hFile != INVALID_HANDLE_VALUE) {
-                        CloseHandle(PerHandleData->hFile);
-                        PerHandleData->hFile = INVALID_HANDLE_VALUE;
-                    }
-                    close_client(PerHandleData);
-                }
-            } else if (PerHandleData->after_write == AFTER_WRITE_DRAIN_CLOSE) {
-                /* 413 已发送，关闭发送方向，然后投递 WSARecv 丢弃剩余 body */
-                shutdown(PerHandleData->Socket, SD_SEND);
-                PER_IO_OPERATION_DATA *rio = &PerHandleData->read_ion->data;
-                ZeroMemory(&rio->Overlapped, sizeof(OVERLAPPED));
-                rio->DataBuf.buf = rio->Buffer;
-                rio->DataBuf.len = DATA_BUFSIZE;
-                rio->Operation   = OP_DRAIN;
-                DWORD FlagsDr = 0, dwRecvDr = 0;
-                WSARecv(PerHandleData->Socket, &rio->DataBuf, 1,
-                        &dwRecvDr, &FlagsDr, &rio->Overlapped, NULL);
-            } else {
-                close_client(PerHandleData);
-            }
-            continue;
+        switch (PerIoData->Operation) {
+        case OP_WRITE:
+            on_write_complete(PerHandleData, PerIoData, BytesTransferred);
+            break;
+        case OP_DRAIN:
+            on_drain(PerHandleData, PerIoData, BytesTransferred);
+            break;
+        case OP_BODY_READ:
+            on_body_read(PerHandleData, PerIoData, BytesTransferred);
+            break;
+        case OP_READ:
+            if (PerHandleData->is_websocket)
+                on_ws_frame(PerHandleData, PerIoData, BytesTransferred);
+            else
+                on_http_read(PerHandleData, PerIoData, BytesTransferred);
+            break;
+        default:
+            close_client(PerHandleData);
+            break;
         }
-
-        /* --- 丢弃模式：将入站数据读光后关闭（OP_DRAIN）--- */
-        if (PerIoData->Operation == OP_DRAIN) {
-            /* BytesTransferred==0 表示 peer 已关闭，安全关闭 */
-            if (BytesTransferred == 0) {
-                close_client(PerHandleData);
-            } else {
-                /* 还有数据，继续丢弃 */
-                ZeroMemory(&PerIoData->Overlapped, sizeof(OVERLAPPED));
-                PerIoData->DataBuf.buf = PerIoData->Buffer;
-                PerIoData->DataBuf.len = DATA_BUFSIZE;
-                PerIoData->Operation   = OP_DRAIN;
-                DWORD FlagsDr2 = 0, dwRecvDr2 = 0;
-                WSARecv(PerHandleData->Socket, &PerIoData->DataBuf, 1,
-                        &dwRecvDr2, &FlagsDr2, &PerIoData->Overlapped, NULL);
-            }
-            continue;
-        }
-
-        /* --- 大 body 接收中（OP_BODY_READ）--- */
-        if (PerIoData->Operation == OP_BODY_READ) {
-            PerHandleData->full_received += (int)BytesTransferred;
-            if (PerHandleData->full_received < PerHandleData->full_total) {
-                /* body 还未全部到齐，继续读：每次最多投递 DATA_BUFSIZE 避免锁大块非分页池 */
-                PER_IO_OPERATION_DATA *rio = &PerHandleData->read_ion->data;
-                ZeroMemory(&rio->Overlapped, sizeof(OVERLAPPED));
-                int remaining = PerHandleData->full_total - PerHandleData->full_received;
-                int chunk     = (remaining < DATA_BUFSIZE) ? remaining : DATA_BUFSIZE;
-                rio->DataBuf.buf = PerHandleData->full_buf + PerHandleData->full_received;
-                rio->DataBuf.len = (DWORD)chunk;
-                rio->Operation   = OP_BODY_READ;
-                DWORD FlagsB = 0, dwRecvB = 0;
-                WSARecv(PerHandleData->Socket, &rio->DataBuf, 1,
-                        &dwRecvB, &FlagsB, &rio->Overlapped, NULL);
-            } else {
-                /* 全部 body 到齐，分发 */
-                char *full = PerHandleData->full_buf;
-                full[PerHandleData->full_total] = '\0';
-                PerHandleData->full_buf      = NULL;
-                PerHandleData->full_total    = 0;
-                PerHandleData->full_received = 0;
-                dispatch_http(PerHandleData, full);
-                free(full);
-            }
-            continue;
-        }
-
-        /* --- 读操作完成（OP_READ）--- */
-        /* 计算本次累积总字节（支持分包追加读） */
-        DWORD total_recv = PerHandleData->recv_total + BytesTransferred;
-        PerIoData->Buffer[total_recv] = '\0';  /* 全部数据后放 null 终止符 */
-
-        /* ==== WebSocket 连接：帧解析路径 ==== */
-        if (PerHandleData->is_websocket) {
-            ws_frame_t frame;
-            int rc = ws_parse_frame((unsigned char *)PerIoData->Buffer,
-                                    BytesTransferred, &frame);
-            if (rc != 0) {
-                close_client(PerHandleData);
-                continue;
-            }
-
-            if (frame.opcode == WS_OP_CLOSE) {
-                ws_buf_t cf = ws_build_close();
-                start_async_write(PerHandleData, AFTER_WRITE_CLOSE,
-                                  cf.data, (int)cf.size);
-                free(cf.data);
-                free(frame.payload);
-                continue;
-            }
-
-            if (frame.opcode == WS_OP_PING) {
-                ws_buf_t pong = ws_build_pong(frame.payload, frame.payload_len);
-                start_async_write(PerHandleData, AFTER_WRITE_READ,
-                                  pong.data, (int)pong.size);
-                free(pong.data);
-                free(frame.payload);
-                continue;
-            }
-
-            /* 文本/二进制消息 → 调用用户回调 */
-            if (PerHandleData->ws_handler && frame.payload) {
-                char *reply = NULL;
-                size_t reply_len = 0;
-                PerHandleData->ws_handler(
-                    (const char *)frame.payload, frame.payload_len,
-                    &reply, &reply_len);
-
-                if (reply && reply_len > 0) {
-                    ws_buf_t tf = ws_build_text(reply, reply_len);
-                    start_async_write(PerHandleData, AFTER_WRITE_READ,
-                                      tf.data, (int)tf.size);
-                    free(tf.data);
-                } else {
-                    /* 无回复，继续读 */
-                    RESET_IO_FOR_RECV(PerIoData);
-                    DWORD Flags2 = 0, dwRecv2 = 0;
-                    WSARecv(PerHandleData->Socket, &PerIoData->DataBuf, 1,
-                            &dwRecv2, &Flags2, &PerIoData->Overlapped, NULL);
-                }
-                free(reply);
-            } else {
-                /* 无回调或无 payload，继续读 */
-                RESET_IO_FOR_RECV(PerIoData);
-                DWORD Flags2 = 0, dwRecv2 = 0;
-                WSARecv(PerHandleData->Socket, &PerIoData->DataBuf, 1,
-                        &dwRecv2, &Flags2, &PerIoData->Overlapped, NULL);
-            }
-            free(frame.payload);
-            continue;
-        }
-
-        /* ==== HTTP 请求路径 ==== */
-
-        /* 判断是否收到完整的 HTTP 请求（含 \r\n\r\n） */
-        if (!strstr(PerIoData->Buffer, "\r\n\r\n")) {
-            /* 请求不完整：追加读取，不覆盖已收到的数据 */
-            if (total_recv >= DATA_BUFSIZE - 1) {
-                /* 请求头超缓冲区上限，直接关闭 */
-                close_client(PerHandleData);
-                continue;
-            }
-            PerHandleData->recv_total = total_recv;
-            ZeroMemory(&PerIoData->Overlapped, sizeof(OVERLAPPED));
-            PerIoData->DataBuf.buf = PerIoData->Buffer + total_recv; /* 追加位置 */
-            PerIoData->DataBuf.len = DATA_BUFSIZE - 1 - total_recv;  /* 剩余容量 */
-            PerIoData->Operation   = OP_READ;
-            DWORD Flags = 0, dwRecv = 0;
-            WSARecv(PerHandleData->Socket, &PerIoData->DataBuf, 1,
-                    &dwRecv, &Flags, &PerIoData->Overlapped, NULL);
-            continue;
-        }
-        /* 请求头完整，重置分包计数 */
-        PerHandleData->recv_total = 0;
-
-        /* 检查 Content-Length：如果有大 body，切换到 OP_BODY_READ 模式 */
-        {
-            char *hdr_end  = strstr(PerIoData->Buffer, "\r\n\r\n");
-            int   hdr_len  = (int)(hdr_end - PerIoData->Buffer) + 4;
-            long  cl       = get_content_length(PerIoData->Buffer);
-
-            if (cl > MAX_BODY_SIZE) {
-                /* 413 Content Too Large：先发响应，再 drain 入站数据，避免 TCP RST 覆盖响应 */
-                static const char s413[] =
-                    "HTTP/1.1 413 Content Too Large\r\n"
-                    "Content-Length: 0\r\nConnection: close\r\n\r\n";
-                start_async_write(PerHandleData, AFTER_WRITE_DRAIN_CLOSE,
-                                  s413, (int)(sizeof(s413) - 1));
-                continue;
-            }
-
-            int body_in_buf = (int)total_recv - hdr_len;
-            if (cl > 0 && body_in_buf < (int)cl) {
-                /* body 不完整，分配大缓冲区继续读 */
-                int   full_sz = hdr_len + (int)cl;
-                char *full    = (char *)malloc((size_t)full_sz + 1);
-                if (!full) { close_client(PerHandleData); continue; }
-                memcpy(full, PerIoData->Buffer, (size_t)total_recv);
-
-                PerHandleData->full_buf      = full;
-                PerHandleData->full_total    = full_sz;
-                PerHandleData->full_received = (int)total_recv;
-
-                PER_IO_OPERATION_DATA *rio = &PerHandleData->read_ion->data;
-                ZeroMemory(&rio->Overlapped, sizeof(OVERLAPPED));
-                int remaining0 = full_sz - (int)total_recv;
-                int chunk0     = (remaining0 < DATA_BUFSIZE) ? remaining0 : DATA_BUFSIZE;
-                rio->DataBuf.buf = full + (int)total_recv;
-                rio->DataBuf.len = (DWORD)chunk0;
-                rio->Operation   = OP_BODY_READ;
-                DWORD FlagsB = 0, dwRecvB = 0;
-                WSARecv(PerHandleData->Socket, &rio->DataBuf, 1,
-                        &dwRecvB, &FlagsB, &rio->Overlapped, NULL);
-                continue;
-            }
-        }
-
-        /* body 完整（或无 body），直接分发 */
-        dispatch_http(PerHandleData, PerIoData->Buffer);
     }
     return 0;
 }
