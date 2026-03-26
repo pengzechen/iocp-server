@@ -727,6 +727,102 @@ lua_setfield(L, -2, "after_write");</code></pre>
 <p>Lua 脚本只需要三行就能完成异步数据库查询：调用 <code>db.async_query</code>、返回 <code>"db_pending"</code>、定义全局回调函数。C 层的 IOCP 集成、线程安全、连接生命周期管理对 Lua 完全透明。</p>
 ]]
     },
+    {
+        id = 10,
+        title = "实测对比：C IOCP vs Python HTTP 服务器性能",
+        tag = "性能优化",
+        date = "2026-03-26",
+        read_time = "7 分钟",
+        author = "IOCP 开发者",
+        excerpt = "用完全相同的业务逻辑（SQLite 查询 + JSON 响应），对比 C IOCP 服务器与 Python 服务器在 64 并发下的吞吐量、延迟分布，数据说话。",
+        body = [[
+<h2>背景</h2>
+<p>「C 写 HTTP 服务器比 Python 快」是常识，但<strong>快多少？</strong>是个值得用数字回答的问题。</p>
+<p>本次测试使用同一个 SQLite 数据库文件，实现完全等价的接口：</p>
+<ul>
+<li><strong>C 服务器</strong>（端口 8080）：本项目 IOCP 异步服务器，Lua 脚本路由，异步 SQLite 线程池查询</li>
+<li><strong>Python 服务器</strong>（端口 8081）：FastAPI + uvicorn + aiosqlite，主流 Python 异步 Web 栈</li>
+</ul>
+<p>接口：<code>GET /blog/api/posts</code>，执行 <code>SELECT id, title, tag, date, read_time, author, excerpt FROM blog_posts ORDER BY id ASC</code>，返回 JSON。</p>
+
+<h2>测试环境与方法</h2>
+<table>
+<thead><tr><th>项目</th><th>说明</th></tr></thead>
+<tbody>
+<tr><td>测试工具</td><td>自制 bench_posts.py（Python 标准库 http.client）</td></tr>
+<tr><td>模式</td><td>Keep-Alive，64 个线程各复用一条 TCP 连接</td></tr>
+<tr><td>总请求数</td><td>1984（64 × 31）</td></tr>
+<tr><td>数据量</td><td>9 条记录，响应体 2748 字节</td></tr>
+<tr><td>网络</td><td>本机 loopback（127.0.0.1），消除网络抖动干扰</td></tr>
+<tr><td>预热</td><td>每服务 20 个预热请求后再计时</td></tr>
+</tbody>
+</table>
+
+<h2>完整测试数据</h2>
+<table>
+<thead><tr><th>指标</th><th>C IOCP</th><th>Python</th><th>差距</th></tr></thead>
+<tbody>
+<tr><td>吞吐量 (RPS)</td><td><strong>5,061</strong></td><td>710</td><td>C 快 <strong>7.1×</strong></td></tr>
+<tr><td>总耗时</td><td>0.392 s</td><td>2.794 s</td><td>C 快 7.1×</td></tr>
+<tr><td>延迟 avg</td><td>6.49 ms</td><td>86.96 ms</td><td>C 低 13.4×</td></tr>
+<tr><td>延迟 p50</td><td>5.28 ms</td><td>83.13 ms</td><td>C 低 15.7×</td></tr>
+<tr><td>延迟 p95</td><td>15.25 ms</td><td>118.37 ms</td><td>C 低 7.8×</td></tr>
+<tr><td>延迟 p99</td><td>24.11 ms</td><td>196.78 ms</td><td>C 低 <strong>8.2×</strong></td></tr>
+<tr><td>延迟 min</td><td>0.71 ms</td><td>2.22 ms</td><td>C 低 3.1×</td></tr>
+<tr><td>延迟 max</td><td>47.34 ms</td><td>342.24 ms</td><td>—</td></tr>
+<tr><td>错误数</td><td>0</td><td>0</td><td>持平</td></tr>
+</tbody>
+</table>
+
+<h2>数字背后：为什么差 7 倍？</h2>
+<p>7 倍的吞吐量差距不是信仰问题，是几个可量化的因素叠加：</p>
+
+<h3>1. 内存分配与 GC 压力</h3>
+<p>C 服务器使用<strong>对象池</strong>（预分配 4096 个连接节点 + IO 节点），请求处理全程零 malloc。Python 每个请求会触发 asyncio 任务对象、aiosqlite Cursor、JSON 序列化的字符串、HTTP 响应对象等大量小对象分配，GIL 仍然限制 CPython 的并发对象操作。</p>
+
+<h3>2. 线程模型与上下文切换</h3>
+<p>C IOCP 使用内核级完成队列，16 个 worker 线程从不主动休眠——<code>GetQueuedCompletionStatus</code> 在有事件时立即返回，CPU 时间片利用率极高。uvicorn 的事件循环（asyncio）在 I/O 等待期间会切换协程，每次 <code>await</code> 都有一次协程切换开销。</p>
+
+<h3>3. SQLite 查询路径</h3>
+<p>C 服务器将 SQLite 操作卸载到独立<strong>线程池</strong>，查询完成后通过 <code>PostQueuedCompletionStatus</code> 将结果回投 IOCP，IOCP 工作线程全程不阻塞，CPU 持续处理其他请求。aiosqlite 底层同样使用线程池执行器，但协程切换和异步包装层引入了额外延迟。</p>
+
+<h3>4. 序列化开销</h3>
+<p>C 服务器的 JSON 序列化在 Lua 脚本中完成（纯字符串拼接），最终结果直接写入发送缓冲区。Python 的 <code>JSONResponse</code> 底层调用 <code>json.dumps</code>，CPython 下是纯解释执行，处理包含嵌套对象的列表时开销显著高于 C 字符串操作。</p>
+
+<h2>延迟分布的差异</h2>
+<p>p50（中位数）差距（5.28 ms vs 83.13 ms）是最能说明问题的指标：</p>
+<ul>
+<li>C 服务器有一半请求在 5ms 内完成，说明<strong>正常路径非常短</strong>：接收 → SQLite → 序列化 → 发送，全程无锁竞争</li>
+<li>Python 的 p50 高达 83ms，意味着即使"中等"请求也需要等待事件循环调度、协程唤醒、GIL 轮转</li>
+</ul>
+<p>p99 的 8.2× 差距（24ms vs 197ms）反映的则是<strong>尾延迟</strong>——高并发下偶发的 GC 停顿、线程调度抖动在 Python 中被放大得更明显。</p>
+
+<h2>Python 并不是输家</h2>
+<p>710 RPS 的 Keep-Alive 吞吐量对于绝大多数真实业务场景已经完全够用。Python 的优势在于：</p>
+<ul>
+<li>开发速度：同样的业务逻辑，Python 写 30 行，C+Lua 写 80 行</li>
+<li>生态丰富：ORM、鉴权、缓存、消息队列等开箱即用</li>
+<li>可维护性：类型注解、自动文档（FastAPI 自带 /docs）</li>
+</ul>
+<p>选 C 的场景：<strong>高并发 + 低延迟 + 资源受限</strong>（嵌入式、边缘计算、百万 QPS 量级）。选 Python 的场景：<strong>快速迭代 + 中等流量 + 团队熟悉度优先</strong>。</p>
+
+<h2>复现方法</h2>
+<pre><code># 1. 启动 C 服务器（bin/ 目录下）
+.\server2.exe
+
+# 2. 启动 Python 等价服务
+cd bin
+pip install fastapi uvicorn aiosqlite
+python py_server.py           # 监听 :8081
+
+# 3. 运行压测对比
+python bench_posts.py 64 2000 --keepalive</code></pre>
+
+<h2>小结</h2>
+<p>7× 的吞吐量差距来自 C IOCP 在<strong>内存管理、线程模型、I/O 路径</strong>三个层面的系统性优化，而非某一个单点技巧。如果 Python 版本是性能基线，那么从 Python 迁移到 C IOCP，等于免费获得 7 台机器的算力——或者说，用 1/7 的服务器资源跑相同的流量。</p>
+<blockquote>性能不是免费的——C 需要手动管理内存、处理并发边界、写更多代码。是否值得，取决于你的流量规模和对延迟的敏感程度。</blockquote>
+]]
+    },
 }
 
 return POSTS
