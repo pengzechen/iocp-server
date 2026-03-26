@@ -359,14 +359,23 @@ static void start_async_write(LPPER_HANDLE_DATA phd, int after_write,
     WSASend(phd->Socket, &wio->DataBuf, 1, &dwSent, 0, &wio->Overlapped, NULL);
 }
 
+/* 前向声明 */
+static void start_chunked_send(LPPER_HANDLE_DATA phd,
+                                char *buf, int total,
+                                HANDLE hFile, DWORD file_remaining);
+
 /*
- * DB 回调用的发送函数：由 views_db.c 通过 extern 调用。
+ * DB 回调用的发送函数：由 views_db.c / lua_db.c 通过 extern 调用。
  * 在 IOCP 工作线程上下文中执行（DB 事件已序列化，无竞态）。
+ *
+ * 取得 data 的所有权（必须是 malloc 分配），发送完毕后自动 free。
+ * 调用方不得再 free(data)。
  */
-void db_send_response(void *handle, int after, const char *data, int len)
+void db_send_response(void *handle, int after, char *data, int len)
 {
     LPPER_HANDLE_DATA phd = (LPPER_HANDLE_DATA)handle;
-    start_async_write(phd, after, data, len);
+    phd->keep_alive_final = (after == AFTER_WRITE_READ) ? 1 : 0;
+    start_chunked_send(phd, data, len, INVALID_HANDLE_VALUE, 0);
 }
 
 

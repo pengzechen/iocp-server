@@ -94,10 +94,9 @@ static void on_users_query_done(db_conn_handle_t conn_handle,
     res_set_body(&res, body, (unsigned int)off);
     res_buf_t buf = res_build(&res);
 
-    /* 调用 main2.c 中导出的发送函数 */
-    extern void db_send_response(void *phd, int after, const char *data, int len);
+    /* 调用 main2.c 中导出的发送函数（取得 buf.data 所有权） */
+    extern void db_send_response(void *phd, int after, char *data, int len);
     db_send_response(conn_handle, after_write, buf.data, (int)buf.size);
-    free(buf.data);
 }
 
 res_buf_t view_db_users(const request_t *req)
@@ -137,9 +136,8 @@ static void on_insert_done(db_conn_handle_t conn_handle,
     res_set_body(&res, body, (unsigned int)off);
     res_buf_t buf = res_build(&res);
 
-    extern void db_send_response(void *phd, int after, const char *data, int len);
+    extern void db_send_response(void *phd, int after, char *data, int len);
     db_send_response(conn_handle, after_write, buf.data, (int)buf.size);
-    free(buf.data);
 }
 
 res_buf_t view_db_insert(const request_t *req)

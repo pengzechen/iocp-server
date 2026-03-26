@@ -30,8 +30,8 @@
 /* 前向声明：lua_engine.c 中的函数 */
 extern void *lua_engine_get_state(void);
 
-/* 前向声明：main2.c 中的发送函数 */
-extern void db_send_response(void *phd, int after, const char *data, int len);
+/* 前向声明：main2.c 中的发送函数（取得 data 所有权，发完后自动 free） */
+extern void db_send_response(void *phd, int after, char *data, int len);
 
 /* ================================================================
  * Helper: db_result_t → Lua table
@@ -202,7 +202,6 @@ void lua_db_on_complete(void *conn_handle, int after_write,
 
     if (buf.data && conn_handle) {
         db_send_response(conn_handle, after_write, buf.data, (int)buf.size);
-        free(buf.data);
     } else {
         free(buf.data);
     }
