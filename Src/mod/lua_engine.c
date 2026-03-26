@@ -7,6 +7,7 @@
  */
 
 #include "lua_engine.h"
+#include "lua_db.h"
 #include "router.h"
 #include <windows.h>
 #include <stdio.h>
@@ -131,6 +132,12 @@ static void push_request_table(lua_State *L, const request_t *req)
     if (req->route_params)
         hm_foreach(req->route_params, hm_to_lua_cb, L);
     lua_setfield(L, -2, "route_params");
+
+    /* 异步 DB 查询所需的连接上下文 */
+    lua_pushinteger(L, (lua_Integer)req->conn_id);
+    lua_setfield(L, -2, "conn_id");
+    lua_pushinteger(L, (lua_Integer)req->after_write);
+    lua_setfield(L, -2, "after_write");
 }
 
 
@@ -597,6 +604,9 @@ static lua_State *create_lua_state(void)
     lua_setfield(L, -2, "store");
     lua_setglobal(L, "server");
 
+    /* 注册 db.* 库 */
+    lua_db_register(L);
+
     /* 加载脚本 */
     if (g_script_dir[0]) load_scripts(L, g_script_dir);
 
@@ -644,6 +654,12 @@ static lua_State *lua_engine_get(void)
     slot->L   = create_lua_state();
     slot->gen = cur_gen;
     return slot->L;
+}
+
+/* lua_db.c 通过 extern 调用此函数获取当前线程的 lua_State */
+void *lua_engine_get_state(void)
+{
+    return (void *)lua_engine_get();
 }
 
 
@@ -757,6 +773,12 @@ res_buf_t lua_route_dispatch(request_t *req)
 
         lua_pop(L, 2);  /* pop routes_tbl + msgh */
         return result;
+    }
+
+    /* 异步 DB 查询返回 "db_pending" 哨兵字符串 */
+    if (lua_isstring(L, -1) && strcmp(lua_tostring(L, -1), "db_pending") == 0) {
+        lua_pop(L, 3);  /* pop result + routes_tbl + msgh */
+        return RES_DB_PENDING;
     }
 
     result = lua_result_to_response(L, -1);

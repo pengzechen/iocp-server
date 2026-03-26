@@ -539,6 +539,14 @@ static void dispatch_http(LPPER_HANDLE_DATA PerHandleData, char *http_data)
     /* ==== Lua 路由分发 ==== */
     {
         res_buf_t buf = lua_route_dispatch(&req);
+
+        /* 异步 DB 查询已提交，Lua 路由返回哨兵值 */
+        if (buf.data == (char *)(uintptr_t)1 && buf.size == 0) {
+            PerHandleData->db_pending = 1;
+            req_free(&req);
+            return;
+        }
+
         if (buf.data) {
             mw_run_after(&req, &buf);
             lua_mw_run_after(&req, &buf);

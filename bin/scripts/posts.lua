@@ -545,6 +545,188 @@ static DWORD WINAPI db_work_callback(LPVOID ctx) {
 <blockquote>异步不等于非阻塞——底层 SQL 仍是阻塞调用，但通过线程池 + IOCP 通知的组合，IOCP 工作线程始终保持非阻塞，这是 Windows 平台异步 I/O 的标准模式。</blockquote>
 ]]
     },
+    {
+        id = 9,
+        title = "Lua 脚本异步数据库：db.* API 设计与实现",
+        tag = "Lua",
+        date = "2026-04-03",
+        read_time = "8 分钟",
+        author = "IOCP 开发者",
+        excerpt = "将 C 层异步数据库框架暴露给 Lua 脚本，通过全局函数名回调机制兼容 per-thread VM 架构，实现 Lua 路由中的非阻塞 SQL 查询。",
+        body = [[
+<h2>背景</h2>
+<p>上一篇文章实现了 C 层的异步数据库框架（SQLite + QueueUserWorkItem + PostQueuedCompletionStatus）。C 侧的 view 函数可以调用 <code>db_async_query()</code> 提交工作项并返回 <code>RES_DB_PENDING</code> 哨兵值，由 IOCP 在 DB 完成后回调发送响应。</p>
+<p>但项目的 Lua 脚本引擎同样需要数据库能力——博客 API、用户管理等业务逻辑都在 Lua 中编写。本文介绍如何把异步 DB 框架桥接到 Lua 侧，设计了 <code>db.*</code> 全局 API。</p>
+
+<h2>核心挑战：per-thread Lua VM</h2>
+<p>本项目的 Lua 引擎采用 <strong>per-thread VM</strong> 架构——每个 IOCP 工作线程通过 TLS 拥有独立的 <code>lua_State</code>，所有 VM 加载相同的脚本文件。这意味着：</p>
+<ul>
+<li>Lua 中的函数引用（registry index）是 <strong>VM 局部的</strong>，不能跨线程传递</li>
+<li>接收 HTTP 请求的线程 A，和 DB 完成后处理 IOCP 事件的线程 B，运行的是<strong>不同的 lua_State</strong></li>
+<li>传统的"存回调函数引用"方式完全行不通</li>
+</ul>
+
+<h3>解决方案：全局函数名字符串</h3>
+<p>既然每个 VM 加载相同脚本，全局函数在所有 VM 中都存在且同名。我们用<strong>函数名字符串</strong>标识回调：</p>
+<pre><code>-- Lua 路由中
+db.async_query(req, "SELECT * FROM users", "on_users_done")
+return "db_pending"
+
+-- 全局回调函数（所有 VM 中都有）
+function on_users_done(result)
+    return { status = 200, content_type = "application/json",
+             body = json_encode(result.rows) }
+end</code></pre>
+<p>DB 完成后，IOCP 线程（可能是任意工作线程）取出该线程自己的 <code>lua_State</code>，通过 <code>lua_getglobal(L, "on_users_done")</code> 找到函数并调用。因为脚本一致，函数必然存在。</p>
+
+<h2>db.* API 一览</h2>
+<table>
+<thead><tr><th>函数</th><th>说明</th><th>返回</th></tr></thead>
+<tbody>
+<tr><td><code>db.exec(sql)</code></td><td>同步执行无结果集 SQL（建表等）</td><td>ok, errmsg</td></tr>
+<tr><td><code>db.query(sql)</code></td><td>同步查询，返回结果表</td><td>result_table</td></tr>
+<tr><td><code>db.async_query(req, sql, cb)</code></td><td>异步查询，cb 为全局函数名</td><td>无（Lua 端返回 "db_pending"）</td></tr>
+<tr><td><code>db.async_query_params(req, sql, params, cb)</code></td><td>异步参数化查询（防注入）</td><td>无（同上）</td></tr>
+</tbody>
+</table>
+<p>同步 API 适合初始化场景（建表、schema 迁移），异步 API 用于正常请求处理。</p>
+
+<h2>数据流：从请求到响应</h2>
+<pre><code>1. HTTP 请求到达 IOCP 工作线程 A
+2. lua_route_dispatch() 匹配路由，调用 Lua handler
+3. handler 调用 db.async_query(req, sql, "on_done")
+   └── C 侧：提取 req.conn_id + after_write，创建 async_ctx（含回调名）
+   └── 调用 db_async_query()，提交到系统线程池
+4. handler 返回 "db_pending"（字符串）
+5. lua_route_dispatch() 检测到 "db_pending"，返回 RES_DB_PENDING 哨兵
+6. dispatch_http() 检测哨兵，设置 db_pending = 1，不发送响应
+
+--- DB 线程池执行 SQL ---
+
+7. SQL 完成，PostQueuedCompletionStatus 投递 DB_COMPLETION_KEY
+8. IOCP 工作线程 B 取出完成事件
+9. conn_map 查表验证连接存活
+10. lua_db_on_complete():
+    └── 获取线程 B 的 lua_State
+    └── lua_getglobal(L, "on_done") 查找回调
+    └── push_db_result() 将 C 结果转 Lua 表
+    └── pcall 调用回调，获取 response 表
+    └── 构建 HTTP 响应，调用 db_send_response() 发送</code></pre>
+
+<h2>result 表结构</h2>
+<p>回调函数接收的 <code>result</code> 表统一格式：</p>
+<pre><code>{
+    ok       = true,          -- 查询是否成功
+    errmsg   = nil,           -- 错误消息（ok=false 时）
+    affected = 0,             -- 受影响行数（INSERT/UPDATE/DELETE）
+    rows = {                  -- 结果行数组
+        { id = "1", name = "Alice", email = "alice@test.com" },
+        { id = "2", name = "Bob",   email = "bob@test.com" },
+    }
+}</code></pre>
+<p>注意：SQLite 返回的所有值都是字符串（或 NULL 转为空字符串），数字需要 Lua 侧 <code>tonumber()</code> 转换。</p>
+
+<h2>完整使用示例</h2>
+<pre><code>-- 辅助函数
+local function json_ok(data)
+    data.status = "ok"
+    return { status = 200, content_type = "application/json; charset=utf-8",
+             body = json_encode(data) }
+end
+
+local function json_err(result)
+    return { status = 500, content_type = "application/json; charset=utf-8",
+             body = json_encode({ status="error", message=result.errmsg }) }
+end
+
+-- 全局回调
+function on_users_done(result)
+    if not result.ok then return json_err(result) end
+    return json_ok({ count = #result.rows, rows = result.rows })
+end
+
+function on_insert_done(result)
+    if not result.ok then return json_err(result) end
+    return json_ok({ affected = result.affected })
+end
+
+-- 路由：异步查询用户列表
+server.route("GET", "/lua/db/users", function(req)
+    db.async_query(req,
+        "SELECT id, name, email FROM users ORDER BY id DESC",
+        "on_users_done")
+    return "db_pending"
+end)
+
+-- 路由：异步参数化插入
+server.route("GET", "/lua/db/insert", function(req)
+    local name  = req.query["name"]  or "anonymous"
+    local email = req.query["email"] or ""
+    db.async_query_params(req,
+        "INSERT INTO users (name, email) VALUES (?, ?)",
+        { name, email }, "on_insert_done")
+    return "db_pending"
+end)</code></pre>
+
+<h2>C 侧实现要点</h2>
+
+<h3>lua_db_register：注册 db 全局表</h3>
+<p>在 <code>create_lua_state()</code> 中，加载脚本之前调用 <code>lua_db_register(L)</code>，用 <code>luaL_newlib</code> 创建并注册 <code>db</code> 全局表。每个 per-thread VM 都会执行这一步。</p>
+
+<h3>req 表扩展</h3>
+<p>为了让 Lua 侧能传递连接标识，<code>push_request_table()</code> 新增两个字段：</p>
+<pre><code>lua_pushinteger(L, (lua_Integer)req->conn_id);
+lua_setfield(L, -2, "conn_id");
+
+lua_pushinteger(L, (lua_Integer)req->after_write);
+lua_setfield(L, -2, "after_write");</code></pre>
+<p>Lua handler 通过 <code>req</code> 参数透传给 <code>db.async_query()</code>，C 层从 Lua 表中提取这两个值。</p>
+
+<h3>"db_pending" 哨兵检测</h3>
+<p>在 <code>lua_route_dispatch()</code> 中，<code>lua_pcall</code> 成功后、<code>lua_result_to_response</code> 之前，新增检查：</p>
+<pre><code>if (lua_isstring(L, -1) &&
+    strcmp(lua_tostring(L, -1), "db_pending") == 0) {
+    lua_pop(L, 3);
+    return RES_DB_PENDING;
+}</code></pre>
+<p>这让 Lua 路由可以通过 <code>return "db_pending"</code> 触发与 C 路由 <code>return RES_DB_PENDING</code> 完全相同的延迟响应机制。<code>dispatch_http()</code> 中 Lua 分发段也对应增加了哨兵检测。</p>
+
+<h3>lua_db_on_complete：IOCP 回调</h3>
+<p>这是异步链的终点——DB 完成后在 IOCP 线程执行：</p>
+<ol>
+<li>通过 <code>lua_engine_get_state()</code> 获取当前线程的 <code>lua_State</code></li>
+<li><code>lua_getglobal(L, callback_name)</code> 查找回调函数</li>
+<li><code>push_db_result(L, result)</code> 将 C 结构体转为 Lua 表</li>
+<li><code>lua_pcall()</code> 调用回调，获取返回的 response 表</li>
+<li>解析 <code>status/content_type/body</code>，构建 HTTP 响应</li>
+<li>调用 <code>db_send_response()</code> 发送到客户端</li>
+</ol>
+
+<h2>同步 vs 异步：何时用哪个？</h2>
+<table>
+<thead><tr><th>场景</th><th>推荐 API</th><th>理由</th></tr></thead>
+<tbody>
+<tr><td>服务器启动建表</td><td><code>db.exec()</code></td><td>只执行一次，不影响请求处理</td></tr>
+<tr><td>快速查找配置</td><td><code>db.query()</code></td><td>亚毫秒级，阻塞可忽略</td></tr>
+<tr><td>用户请求中的查询</td><td><code>db.async_query()</code></td><td>不阻塞 IOCP 线程</td></tr>
+<tr><td>带用户输入的写入</td><td><code>db.async_query_params()</code></td><td>异步 + 防 SQL 注入</td></tr>
+</tbody>
+</table>
+
+<h2>总结</h2>
+<p>核心设计决策：</p>
+<table>
+<thead><tr><th>问题</th><th>方案</th></tr></thead>
+<tbody>
+<tr><td>跨线程回调标识</td><td>全局函数名字符串（兼容 per-thread VM）</td></tr>
+<tr><td>Lua 端触发延迟响应</td><td><code>return "db_pending"</code> → C 层检测并转为 <code>RES_DB_PENDING</code></td></tr>
+<tr><td>连接标识传递</td><td>req 表新增 conn_id / after_write 字段</td></tr>
+<tr><td>回调中构建响应</td><td>回调返回标准 response 表，C 层统一转换</td></tr>
+</tbody>
+</table>
+<p>Lua 脚本只需要三行就能完成异步数据库查询：调用 <code>db.async_query</code>、返回 <code>"db_pending"</code>、定义全局回调函数。C 层的 IOCP 集成、线程安全、连接生命周期管理对 Lua 完全透明。</p>
+]]
+    },
 }
 
 return POSTS
