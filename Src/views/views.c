@@ -293,6 +293,12 @@ void views_register(void)
 	router_add("GET",  "/upload",  view_upload);
 	router_add("POST", "/upload",  view_upload);   /* 同一函数处理 GET 表单和 POST 提交 */
 
+	/* 异步数据库测试 */
+	router_add("GET",  "/db",         view_db_page);
+	router_add("GET",  "/db/init",    view_db_init);
+	router_add("GET",  "/db/users",   view_db_users);
+	router_add("GET",  "/db/insert",  view_db_insert);
+
 	/* WebSocket 路由：/ws 路径绑定 echo handler */
 	ws_route_add("/ws", ws_echo_handler);
 
@@ -300,5 +306,5 @@ void views_register(void)
 	// mw_use(mw_request_log);      /* 全局 before: 请求日志 */
 	mw_use_after(mw_cors);       /* 全局 after:  CORS 头 */
 
-	printf("[SERVER: Info] %d views + %d ws routes + 2 middlewares registered.\n", 10, 1);
+	printf("[SERVER: Info] %d views + %d ws routes + 2 middlewares registered.\n", 14, 1);
 }

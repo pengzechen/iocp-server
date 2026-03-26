@@ -16,6 +16,7 @@
 #include "mod/lua_engine.h"
 #include "mod/gzip.h"
 #include "mod/config.h"
+#include "mod/db.h"
 #include "views/views.h"
 
 /* 全局配置，由 main() 最先调用 config_load() 填充 */
@@ -103,11 +104,13 @@ typedef struct
 typedef struct
 {
     SOCKET        Socket;
+    ULONG         conn_id;         /* 单调递增连接 ID（异步 DB 弱引用） */
     int           after_write;     /* AFTER_WRITE_READ / AFTER_WRITE_CLOSE / AFTER_WRITE_CONTINUE */
     IO_NODE      *read_ion;        /* 读 IO 节点 */
     IO_NODE      *write_ion;       /* 写 IO 节点（WSASend 用） */
     int           is_websocket;    /* 0=HTTP, 1=WebSocket */
     ws_handler_fn ws_handler;      /* WebSocket 消息回调 */
+    int           db_pending;      /* 1=DB 查询进行中，禁止重入 */
     /* 多块发送状态（静态文件 / 大响应） */
     char         *send_buf;        /* 待发缓冲区（malloc），NULL = 未使用 */
     int           send_total;      /* send_buf 总字节数 */
@@ -168,6 +171,8 @@ static LPPER_HANDLE_DATA handle_alloc(void)
     }
     ZeroMemory(&n->data, sizeof(PER_HANDLE_DATA));
     n->data.hFile = INVALID_HANDLE_VALUE;
+    n->data.conn_id = db_conn_id_next();
+    db_conn_map_register(n->data.conn_id, &n->data);
     return &n->data;
 }
 
@@ -354,6 +359,16 @@ static void start_async_write(LPPER_HANDLE_DATA phd, int after_write,
     WSASend(phd->Socket, &wio->DataBuf, 1, &dwSent, 0, &wio->Overlapped, NULL);
 }
 
+/*
+ * DB 回调用的发送函数：由 views_db.c 通过 extern 调用。
+ * 在 IOCP 工作线程上下文中执行（DB 事件已序列化，无竞态）。
+ */
+void db_send_response(void *handle, int after, const char *data, int len)
+{
+    LPPER_HANDLE_DATA phd = (LPPER_HANDLE_DATA)handle;
+    start_async_write(phd, after, data, len);
+}
+
 
 /*
  * 多块发送：支持任意大小的数据缓冲区，以及可选的文件体。
@@ -392,6 +407,9 @@ static void start_chunked_send(LPPER_HANDLE_DATA phd,
 
 static void close_client(LPPER_HANDLE_DATA phd)
 {
+    /* 先从连接映射表移除，防止 DB 回调拿到已释放的指针 */
+    db_conn_map_unregister(phd->conn_id);
+
     /* 清理大 body 接收缓冲区 */
     if (phd->full_buf)  { free(phd->full_buf);  phd->full_buf  = NULL; }
     /* 清理多块发送 / 文件流资源 */
@@ -447,6 +465,10 @@ static void dispatch_http(LPPER_HANDLE_DATA PerHandleData, char *http_data)
     int ka    = req_should_keep_alive(&req);
     int after = ka ? AFTER_WRITE_READ : AFTER_WRITE_CLOSE;
 
+    /* 注入连接上下文供异步 DB 查询使用 */
+    req.conn_id     = PerHandleData->conn_id;
+    req.after_write = after;
+
     log_info(__FILE__, __LINE__, "%s %s", req.method, req.path);
 
     /* ==== WebSocket 升级检测 ==== */
@@ -496,6 +518,14 @@ static void dispatch_http(LPPER_HANDLE_DATA PerHandleData, char *http_data)
     view_fn fn = router_match(req.method, req.path, &req);
     if (fn) {
         res_buf_t buf = fn(&req);
+
+        /* 异步 DB 查询已提交，view 返回哨兵值，不发送响应 */
+        if (buf.data == (char *)(uintptr_t)1 && buf.size == 0) {
+            PerHandleData->db_pending = 1;
+            req_free(&req);
+            return;
+        }
+
         mw_run_after(&req, &buf);
         lua_mw_run_after(&req, &buf);
         res_buf_gzip_compress(&buf, req.accept_gzip, "text/html");
@@ -1015,6 +1045,28 @@ DWORD WINAPI ProcessIO(LPVOID lpParam)
             continue;
         }
 
+        /* DB 异步查询完成事件 */
+        if (CompletionKey == (ULONG_PTR)DB_COMPLETION_KEY) {
+            db_completion_t *db = (db_completion_t *)lpOverlapped;
+            LPPER_HANDLE_DATA phd =
+                (LPPER_HANDLE_DATA)db_conn_map_lookup(db->conn_id);
+
+            if (phd == NULL) {
+                /* 连接已断开，丢弃结果 */
+                db_result_free(&db->result);
+                if (db->user_data) free(db->user_data);
+            } else {
+                phd->db_pending = 0;
+                if (db->callback) {
+                    db->callback(phd, db->after_write,
+                                 &db->result, db->user_data);
+                }
+                db_result_free(&db->result);
+            }
+            free(db);
+            continue;
+        }
+
         LPPER_HANDLE_DATA       PerHandleData = (LPPER_HANDLE_DATA)CompletionKey;
         LPPER_IO_OPERATION_DATA PerIoData      = (LPPER_IO_OPERATION_DATA)lpOverlapped;
 
@@ -1074,6 +1126,14 @@ int main(int argc, char *argv[])
     lua_engine_init(g_cfg.scripts_dir);
 
     HANDLE CompletionPort = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+
+    /* 初始化异步 DB 模块（依赖 CompletionPort） */
+    if (db_init(g_cfg.db_path, g_cfg.db_pool_min, g_cfg.db_pool_max,
+                CompletionPort) != 0) {
+        fprintf(stderr, "[server] db_init failed, exiting\n");
+        WSACleanup();
+        return 1;
+    }
 
     SYSTEM_INFO si;
     GetSystemInfo(&si);
@@ -1145,6 +1205,7 @@ int main(int argc, char *argv[])
     Sleep(300);   /* 等工作线程完成当前 GQCS 并退出 */
 
     printf("[server] 关机完成。\n");
+    db_shutdown();
     closesocket(sListen);
     WSACleanup();
     return 0;

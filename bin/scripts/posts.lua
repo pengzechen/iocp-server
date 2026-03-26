@@ -380,6 +380,171 @@ static = {
 <blockquote>无全局锁竞争瓶颈，同一台机器上可轻松支持数万并发连接。</blockquote>
 ]]
     },
+    {
+        id = 8,
+        title = "异步数据库查询：SQLite + IOCP 线程池集成",
+        tag = "数据库",
+        date = "2026-04-01",
+        read_time = "10 分钟",
+        author = "IOCP 开发者",
+        excerpt = "在 IOCP HTTP 服务器中集成异步数据库查询，使用 QueueUserWorkItem 线程池执行阻塞 SQL，PostQueuedCompletionStatus 回投 IOCP 实现零竞态回调。",
+        body = [[
+<h2>为什么需要异步 DB 查询？</h2>
+<p>IOCP 工作线程是整个服务器的命脉——它们循环调用 <code>GetQueuedCompletionStatus</code>，处理网络读写、连接接受和响应发送。如果在 IOCP 线程中直接执行 SQL 查询（哪怕只需要 5ms），当并发连接较多时，所有工作线程都可能阻塞在数据库上，导致整个服务器停止响应网络事件。</p>
+<p>解决思路很简单：<strong>把阻塞操作扔到专用线程池，完成后通知 IOCP</strong>。</p>
+
+<h2>架构概览</h2>
+<pre><code>IOCP 工作线程 (CPU×2)              Windows 系统线程池
+      │                                   │
+      │  收到 HTTP 请求                     │
+      │── QueueUserWorkItem ──────────────→│
+      │  立即返回 DB_PENDING                │  阻塞执行 sqlite3_step()
+      │  继续处理其他连接                    │
+      │                                   │  SQL 完成
+      │←── PostQueuedCompletionStatus ────│
+      │  IOCP 取出 DB 完成事件              │
+      │  查 conn_map 验证连接存活           │
+      │  调用回调函数发送响应               │</code></pre>
+<p>整条链路中，IOCP 工作线程从未阻塞在 SQL 上。</p>
+
+<h2>核心问题：连接可能已断开</h2>
+<p>DB 查询在线程池中执行时需要几毫秒到几十毫秒。在这段时间里，客户端可能断开连接，<code>close_client()</code> 已经释放了 <code>PER_HANDLE_DATA</code> 并归还到对象池（甚至被新连接复用）。如果 DB 回调仍持有旧的 <code>phd</code> 指针，就会产生 <strong>use-after-free</strong>。</p>
+
+<h3>解决方案：conn_id 弱引用</h3>
+<p>每个连接分配时获取一个单调递增的 <code>conn_id</code>（原子操作生成），同时注册到全局的 <code>conn_map</code>（hashmap: conn_id → phd*）。DB 工作项只携带 <code>conn_id</code>，不持有指针：</p>
+<pre><code>// handle_alloc() 中
+phd->conn_id = db_conn_id_next();          // 原子自增
+db_conn_map_register(phd->conn_id, phd);   // 注册到映射表
+
+// close_client() 中 —— 必须先移除再释放！
+db_conn_map_unregister(phd->conn_id);      // 移除映射
+closesocket(phd->Socket);                  // 释放资源
+handle_free(phd);</code></pre>
+<p>DB 回调在 IOCP 线程中执行时，先查表：</p>
+<pre><code>void *phd = db_conn_map_lookup(done->conn_id);
+if (phd == NULL) {
+    // 连接已断开，丢弃结果，释放内存
+    db_result_free(&done->result);
+    free(done);
+    return;
+}
+// 连接存活，发送响应
+done->callback(phd, done->after_write, &done->result, done->user_data);</code></pre>
+
+<h2>为什么绑定 IOCP 而不是直接在 DB 线程发响应？</h2>
+<p>如果 DB 线程直接调用 <code>start_async_write()</code>，就和 IOCP 工作线程形成了并发竞争——两个线程同时操作同一个 <code>phd</code> 的字段（<code>after_write</code>、<code>write_ion</code>、socket 关闭标志等），需要给每个连接加细粒度锁，代码复杂度急剧上升。</p>
+<p>通过 <code>PostQueuedCompletionStatus</code>，DB 完成事件和网络 I/O 完成事件一样排进 IOCP 队列，由工作线程串行取出处理。同一连接的所有操作（读完成、写完成、DB 完成、关闭）在同一个模型下调度，<strong>天然无竞态</strong>。</p>
+<blockquote>PostQueuedCompletionStatus 的开销极小（往内核队列塞一个完成包），换来的是整个连接生命周期操作的序列化——这正是 IOCP 的设计哲学。</blockquote>
+
+<h2>DB 模块 API</h2>
+<p>对外接口定义在 <code>db.h</code>，核心 API：</p>
+<table>
+<thead><tr><th>函数</th><th>说明</th></tr></thead>
+<tbody>
+<tr><td><code>db_init()</code></td><td>打开 SQLite（WAL 模式 + FK），初始化 conn_map 和临界区</td></tr>
+<tr><td><code>db_shutdown()</code></td><td>关闭数据库，释放映射表和临界区</td></tr>
+<tr><td><code>db_async_query()</code></td><td>提交异步 SQL（无参数），立即返回</td></tr>
+<tr><td><code>db_async_query_params()</code></td><td>提交异步参数化 SQL（防注入），立即返回</td></tr>
+<tr><td><code>db_sync_query()</code></td><td>同步执行有结果集的 SQL（建表等初始化场景）</td></tr>
+<tr><td><code>db_sync_exec()</code></td><td>同步执行无结果集的 SQL</td></tr>
+</tbody>
+</table>
+
+<h3>异步查询流程代码</h3>
+<pre><code>// view 函数中提交异步查询
+res_buf_t view_db_users(const request_t *req)
+{
+    db_async_query(req->conn_id, req->after_write,
+                   "SELECT id, name, email FROM users",
+                   on_users_query_done, NULL);
+    return RES_DB_PENDING;   // 哨兵值，告诉框架"响应稍后发送"
+}
+
+// 回调：在 IOCP 线程中执行
+static void on_users_query_done(db_conn_handle_t conn,
+                                int after_write,
+                                db_result_t *result,
+                                void *user_data)
+{
+    // 构建 JSON 响应
+    char body[8192];
+    // ... 遍历 result->rows 构建 JSON ...
+    
+    // 发送响应
+    db_send_response(conn, after_write, buf.data, buf.size);
+}</code></pre>
+
+<h2>RES_DB_PENDING 哨兵值</h2>
+<p>view 函数返回 <code>RES_DB_PENDING</code>（一个特殊的 <code>res_buf_t</code>）信号给 <code>dispatch_http</code>：这个请求的响应尚未就绪，不要发送也不要关闭连接。等 DB 回调触发后，框架会负责发送真正的响应。</p>
+<pre><code>#define RES_DB_PENDING  ((res_buf_t){ (char *)(uintptr_t)1, 0 })
+
+// dispatch_http 中检测
+res_buf_t buf = view_handler(req);
+if (buf.data == (char*)(uintptr_t)1 && buf.size == 0) {
+    // DB 异步操作进行中，不发送响应
+    return;
+}</code></pre>
+
+<h2>参数化查询防注入</h2>
+<p>直接拼接用户输入到 SQL 是经典的注入漏洞。框架提供 <code>db_async_query_params()</code>，通过 <code>sqlite3_bind_text</code> 绑定参数：</p>
+<pre><code>// 安全：参数化查询
+const char *params[] = { name, email };
+db_async_query_params(conn_id, after_write,
+    "INSERT INTO users (name, email) VALUES (?, ?)",
+    params, 2, on_insert_done, NULL);
+
+// 危险：字符串拼接（绝对不要这样做！）
+// snprintf(sql, sizeof(sql),
+//     "INSERT INTO users (name) VALUES ('%s')", name);</code></pre>
+<p>框架内部会深拷贝 SQL 和参数数组，提交到线程池后在临界区中执行 <code>sqlite3_bind_text</code>，SQLITE_STATIC 安全，因为参数生命周期覆盖了整个 step 过程。</p>
+
+<h2>线程安全设计</h2>
+<p>SQLite 的同一个 <code>sqlite3*</code> 连接不是线程安全的（即使开启了 SQLITE_THREADSAFE）。本框架使用<strong>单连接 + CRITICAL_SECTION</strong> 保护：</p>
+<pre><code>static CRITICAL_SECTION g_db_cs;
+
+static DWORD WINAPI db_work_callback(LPVOID ctx) {
+    db_work_item_t *item = (db_work_item_t *)ctx;
+    
+    EnterCriticalSection(&g_db_cs);      // 串行化 SQL 执行
+    db_result_t result = sqlite_exec_query(item->sql);
+    LeaveCriticalSection(&g_db_cs);
+    
+    // 构建完成上下文，投递 IOCP
+    PostQueuedCompletionStatus(g_hCompPort, 0,
+        DB_COMPLETION_KEY, (LPOVERLAPPED)done);
+    return 0;
+}</code></pre>
+<p>WAL 模式下读操作可以并发（读不阻塞写），但写操作仍需串行。对于大多数 Web 场景，单连接 + CS 足够；如果写入并发极高，可扩展为连接池。</p>
+
+<h2>32 位 MinGW 适配</h2>
+<p>项目使用 MinGW 32-bit（GCC 9.2）编译，踩了两个坑：</p>
+<ul>
+<li><strong>Thread Pool API 不可用</strong>：MinGW32 的头文件没有 <code>PTP_POOL</code>、<code>TP_CALLBACK_ENVIRON</code> 等类型定义。改用 <code>QueueUserWorkItem</code>（Win2K 即可用），使用系统默认线程池</li>
+<li><strong>InterlockedIncrement64 不可用</strong>：32 位系统无原生 64 位原子操作。将 conn_id 类型从 <code>uint64_t</code> 降为 <code>ULONG</code>（32 位），使用 <code>InterlockedIncrement</code></li>
+</ul>
+
+<h2>可扩展性</h2>
+<p>当前实现使用 SQLite 作为后端，但架构预留了扩展点：</p>
+<ul>
+<li><code>db_work_callback</code> 中的执行逻辑可替换为 MySQL C API（<code>mysql_real_query</code>）或 Redis（<code>redisCommand</code>）</li>
+<li>查询结果使用通用的 <code>db_result_t</code>（行/列/错误消息），与后端无关</li>
+<li>配置文件中的 <code>[database]</code> 分组已预留 <code>pool_min</code> / <code>pool_max</code> 参数，可用于真正的连接池</li>
+</ul>
+
+<h2>总结</h2>
+<table>
+<thead><tr><th>设计决策</th><th>方案</th><th>理由</th></tr></thead>
+<tbody>
+<tr><td>SQL 执行位置</td><td>QueueUserWorkItem 线程池</td><td>不阻塞 IOCP 工作线程</td></tr>
+<tr><td>结果通知方式</td><td>PostQueuedCompletionStatus</td><td>序列化连接操作，天然无竞态</td></tr>
+<tr><td>连接生命周期</td><td>conn_id + hashmap 弱引用</td><td>安全处理连接已断开场景</td></tr>
+<tr><td>SQL 安全</td><td>sqlite3_bind_text 参数化</td><td>防止 SQL 注入</td></tr>
+<tr><td>SQLite 线程安全</td><td>单连接 + CRITICAL_SECTION</td><td>简单可靠，WAL 模式下够用</td></tr>
+</tbody>
+</table>
+<blockquote>异步不等于非阻塞——底层 SQL 仍是阻塞调用，但通过线程池 + IOCP 通知的组合，IOCP 工作线程始终保持非阻塞，这是 Windows 平台异步 I/O 的标准模式。</blockquote>
+]]
+    },
 }
 
 return POSTS

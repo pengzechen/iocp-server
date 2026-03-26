@@ -50,6 +50,20 @@ res_buf_t view_upload(const request_t *req);
 void ws_echo_handler(const char *msg, size_t msg_len,
                      char **reply, size_t *reply_len);
 
+/* ---- 异步数据库测试视图 ---- */
+
+/* GET /db         测试首页 */
+res_buf_t view_db_page(const request_t *req);
+
+/* GET /db/init    同步建表 */
+res_buf_t view_db_init(const request_t *req);
+
+/* GET /db/users   异步查询用户列表 */
+res_buf_t view_db_users(const request_t *req);
+
+/* GET /db/insert?name=xx&email=xx  异步插入用户 */
+res_buf_t view_db_insert(const request_t *req);
+
 /* ---- 中间件 ---- */
 
 /* before: 请求日志（全局） */

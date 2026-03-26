@@ -26,3 +26,10 @@ static = {
     scan_interval = 10,   -- background dir-scan interval (sec)
     cache_mb      = 50,   -- in-memory cache limit (MB), 0 = unlimited
 }
+
+-- database (async query)
+database = {
+    path     = "./data.db",   -- SQLite database file
+    pool_min = 2,             -- thread pool min threads
+    pool_max = 8,             -- thread pool max threads
+}

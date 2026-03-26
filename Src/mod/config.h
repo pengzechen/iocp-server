@@ -38,6 +38,11 @@ typedef struct {
     char log_file[256];        /* 日志文件路径，默认 server.log */
     int  log_level;            /* 最低记录级别：0=info 1=debug 2=warn 3=error */
     int  log_max_mb;           /* 日志文件最大大小（MB），默认 10 */
+
+    /* 数据库 */
+    char db_path[256];         /* SQLite 数据库文件路径，默认 ./data.db */
+    int  db_pool_min;          /* DB 线程池最小线程数，默认 2 */
+    int  db_pool_max;          /* DB 线程池最大线程数，默认 8 */
 } server_config_t;
 
 

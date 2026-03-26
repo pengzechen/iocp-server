@@ -78,6 +78,10 @@ static void config_set_defaults(server_config_t *cfg)
     strncpy(cfg->log_file, "server.log", sizeof(cfg->log_file) - 1);
     cfg->log_level  = 0;   /* info */
     cfg->log_max_mb = 10;
+
+    strncpy(cfg->db_path, "./data.db", sizeof(cfg->db_path) - 1);
+    cfg->db_pool_min = 2;
+    cfg->db_pool_max = 8;
 }
 
 /* ================================================================
@@ -146,6 +150,13 @@ static const char k_default_config[] =
 "static = {\n"
 "    scan_interval = 10,   -- background dir-scan interval (sec)\n"
 "    cache_mb      = 50,   -- in-memory cache limit (MB), 0 = unlimited\n"
+"}\n"
+"\n"
+"-- database (async query)\n"
+"database = {\n"
+"    path     = \"./data.db\",   -- SQLite database file\n"
+"    pool_min = 2,              -- thread pool min threads\n"
+"    pool_max = 8,              -- thread pool max threads\n"
 "}\n";
 
 /* ================================================================
@@ -247,6 +258,15 @@ void config_load(server_config_t *cfg, const char *path)
     }
     lua_pop(L, 1);
 
+    /* ---- [database] ---- */
+    lua_getglobal(L, "database");
+    if (lua_istable(L, -1)) {
+        get_str_field(L, "path",     cfg->db_path, (int)sizeof(cfg->db_path));
+        get_int_field(L, "pool_min", &cfg->db_pool_min);
+        get_int_field(L, "pool_max", &cfg->db_pool_max);
+    }
+    lua_pop(L, 1);
+
     lua_close(L);
 
     /* 安全约束 */
@@ -261,6 +281,9 @@ void config_load(server_config_t *cfg, const char *path)
     if (cfg->static_cache_mb  < 0)             cfg->static_cache_mb  = 0;
     if (cfg->log_level < 0 || cfg->log_level > 3) cfg->log_level = 0;
     if (cfg->log_max_mb < 1)                   cfg->log_max_mb = 1;
+    if (cfg->db_pool_min < 1)                  cfg->db_pool_min = 1;
+    if (cfg->db_pool_max < cfg->db_pool_min)   cfg->db_pool_max = cfg->db_pool_min;
+    if (cfg->db_pool_max > 64)                 cfg->db_pool_max = 64;
 }
 
 void config_dump(const server_config_t *cfg)
@@ -283,5 +306,7 @@ void config_dump(const server_config_t *cfg)
     printf("  log_max_mb        : %d MB\n", cfg->log_max_mb);
     printf("  static_scan       : %d s\n",  cfg->static_scan_interval);
     printf("  static_cache      : %d MB\n", cfg->static_cache_mb);
+    printf("  db_path           : %s\n",  cfg->db_path);
+    printf("  db_pool           : %d-%d threads\n", cfg->db_pool_min, cfg->db_pool_max);
     printf("==========================================\n");
 }
