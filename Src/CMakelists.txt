@@ -53,3 +53,17 @@ target_include_directories(server2 PRIVATE
 target_compile_definitions(server2 PRIVATE _WIN32_WINNT=0x0600)
 target_compile_options(server2 PRIVATE -finput-charset=UTF-8 -fexec-charset=UTF-8)
 target_link_libraries(server2 ws2_32 jansson z)
+
+# test_request：request 模块单元测试（独立可执行）
+add_executable(test_request
+    mod/request.c
+    mod/gzip.c
+    lib/hashmap/hashmap.c
+    lib/string_view/string_view.c
+    lib/tests/test_request.c
+)
+target_include_directories(test_request PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+)
+target_compile_options(test_request PRIVATE -finput-charset=UTF-8 -fexec-charset=UTF-8)
+target_link_libraries(test_request z ws2_32)

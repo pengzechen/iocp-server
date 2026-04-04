@@ -108,7 +108,8 @@ struct req {
 
 	int 			multi_part_num;
 	struct Multipart * multi    [ MULTI_PART_MAX_NUM];
-	hashmap_t      *route_params;  /* 路由参数捕获（:id / *wildcard），NULL = 无 */	int             accept_gzip;   /* 1 = 客户端支持 gzip 压缩 */
+	hashmap_t      *route_params;  /* 路由参数捕获（:id / *wildcard），NULL = 无 */	
+	int             accept_gzip;   /* 1 = 客户端支持 gzip 压缩 */
 	unsigned long   conn_id;       /* 关联的连接 ID（异步 DB 查询用） */
 	int             after_write;   /* keep-alive 信息（AFTER_WRITE_READ / CLOSE） */
 };
