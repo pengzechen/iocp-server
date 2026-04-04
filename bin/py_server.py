@@ -22,6 +22,7 @@ import argparse
 import json
 import os
 import sqlite3
+from urllib.parse import urlparse, parse_qs
 
 DB_PATH = os.path.join(os.path.dirname(__file__), "data.db")
 
@@ -30,10 +31,37 @@ SQL = (
     "FROM blog_posts ORDER BY id ASC"
 )
 
+SQL_SINGLE = (
+    "SELECT id, title, tag, date, read_time, author, excerpt, body "
+    "FROM blog_posts WHERE id = ?"
+)
+
 
 # ---------------------------------------------------------------
 # 公共查询逻辑（同步，供 stdlib / Flask 后端直接调用）
 # ---------------------------------------------------------------
+def query_post(post_id: int):
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        cur = conn.execute(SQL_SINGLE, (post_id,))
+        row = cur.fetchone()
+        if row is None:
+            return None
+        return {
+            "id":        int(row["id"]),
+            "title":     row["title"],
+            "tag":       row["tag"],
+            "date":      row["date"],
+            "read_time": row["read_time"],
+            "author":    row["author"],
+            "excerpt":   row["excerpt"],
+            "body":      row["body"],
+        }
+    finally:
+        conn.close()
+
+
 def query_posts():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
@@ -91,6 +119,28 @@ def run_fastapi(port: int):
             }
             return JSONResponse(result)
 
+        @app.get("/blog/api/post")
+        async def post(id: int = None):
+            if id is None:
+                return JSONResponse({"error": "missing id"}, status_code=400)
+            async with aiosqlite.connect(DB_PATH) as db:
+                db.row_factory = aiosqlite.Row
+                async with db.execute(SQL_SINGLE, (id,)) as cur:
+                    row = await cur.fetchone()
+            if row is None:
+                return JSONResponse({"error": "not found"}, status_code=404)
+            result = {
+                "id":        int(row["id"]),
+                "title":     row["title"],
+                "tag":       row["tag"],
+                "date":      row["date"],
+                "read_time": row["read_time"],
+                "author":    row["author"],
+                "excerpt":   row["excerpt"],
+                "body":      row["body"],
+            }
+            return JSONResponse(result)
+
         print(f"[py_server] FastAPI+uvicorn  listening on :{port}")
         uvicorn.run(app, host="0.0.0.0", port=port, log_level="warning")
 
@@ -112,6 +162,15 @@ def run_fastapi_sync(port: int):
         def posts():
             return JSONResponse(query_posts())
 
+        @app.get("/blog/api/post")
+        def post(id: int = None):
+            if id is None:
+                return JSONResponse({"error": "missing id"}, status_code=400)
+            data = query_post(id)
+            if data is None:
+                return JSONResponse({"error": "not found"}, status_code=404)
+            return JSONResponse(data)
+
         print(f"[py_server] FastAPI(sync)+uvicorn  listening on :{port}")
         uvicorn.run(app, host="0.0.0.0", port=port, log_level="warning",
                     workers=1)
@@ -125,13 +184,24 @@ def run_fastapi_sync(port: int):
 # ---------------------------------------------------------------
 def run_flask(port: int):
     try:
-        from flask import Flask, jsonify
+        from flask import Flask, jsonify, request as flask_req
 
         app = Flask(__name__)
 
         @app.route("/blog/api/posts")
         def posts():
             return jsonify(query_posts())
+
+        @app.route("/blog/api/post")
+        def post():
+            try:
+                post_id = int(flask_req.args.get("id", ""))
+            except (ValueError, TypeError):
+                return jsonify({"error": "missing id"}), 400
+            data = query_post(post_id)
+            if data is None:
+                return jsonify({"error": "not found"}), 404
+            return jsonify(data)
 
         print(f"[py_server] Flask(threaded)  listening on :{port}")
         app.run(host="0.0.0.0", port=port, threaded=True, debug=False)
@@ -153,21 +223,40 @@ def run_stdlib(port: int):
             pass  # 静默日志，减少 I/O 干扰压测
 
         def do_GET(self):
-            if self.path == "/blog/api/posts":
+            parsed = urlparse(self.path)
+            qs = parse_qs(parsed.query)
+
+            def send_json(status, obj):
+                body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            if parsed.path == "/blog/api/posts":
                 try:
-                    data = json.dumps(query_posts(), ensure_ascii=False).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json; charset=utf-8")
-                    self.send_header("Content-Length", str(len(data)))
-                    self.end_headers()
-                    self.wfile.write(data)
+                    send_json(200, query_posts())
                 except Exception as e:
-                    body = json.dumps({"error": str(e)}).encode()
-                    self.send_response(500)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
+                    send_json(500, {"error": str(e)})
+            elif parsed.path == "/blog/api/post":
+                ids = qs.get("id", [])
+                if not ids:
+                    send_json(400, {"error": "missing id"})
+                    return
+                try:
+                    post_id = int(ids[0])
+                except ValueError:
+                    send_json(400, {"error": "missing id"})
+                    return
+                try:
+                    data = query_post(post_id)
+                    if data is None:
+                        send_json(404, {"error": "not found"})
+                    else:
+                        send_json(200, data)
+                except Exception as e:
+                    send_json(500, {"error": str(e)})
             else:
                 self.send_response(404)
                 self.end_headers()

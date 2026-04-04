@@ -24,7 +24,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 # 配置
 # ---------------------------------------------------------------
 HOST = "127.0.0.1"
-PATH = "/blog/api/posts"
+PATH        = "/blog/api/posts"
+PATH_SINGLE = "/blog/api/post?id=8"
 
 SERVERS = {
     "C IOCP":  8080,
@@ -81,19 +82,24 @@ def _do_keepalive(host, port, path, n_per_conn):
 # ---------------------------------------------------------------
 # 验证响应内容
 # ---------------------------------------------------------------
-def verify_response(host, port):
+def verify_response(host, port, path=PATH):
     try:
         conn = http.client.HTTPConnection(host, port, timeout=5)
-        conn.request("GET", PATH)
+        conn.request("GET", path)
         resp = conn.getresponse()
         body = resp.read().decode("utf-8")
         conn.close()
         if resp.status != 200:
             return False, f"HTTP {resp.status}"
         data = json.loads(body)
-        if "posts" not in data:
-            return False, "响应缺少 'posts' 字段"
-        return True, f"OK — {len(data['posts'])} 条记录，{len(body)} 字节"
+        if path.startswith("/blog/api/post?"):
+            if "id" not in data:
+                return False, "响应缺少 'id' 字段"
+            return True, f"OK — id={data['id']}  {len(body)} 字节"
+        else:
+            if "posts" not in data:
+                return False, "响应缺少 'posts' 字段"
+            return True, f"OK — {len(data['posts'])} 条记录，{len(body)} 字节"
     except Exception as e:
         return False, str(e)
 
@@ -101,7 +107,7 @@ def verify_response(host, port):
 # ---------------------------------------------------------------
 # 核心压测函数
 # ---------------------------------------------------------------
-def bench(label, port, concurrency, total, keepalive):
+def bench(label, port, concurrency, total, keepalive, path=PATH):
     latencies = []
     errors = []
     status_ok = 0
@@ -116,7 +122,7 @@ def bench(label, port, concurrency, total, keepalive):
 
         with ThreadPoolExecutor(max_workers=concurrency) as pool:
             futs = [
-                pool.submit(_do_keepalive, HOST, port, PATH, n_per_conn)
+                pool.submit(_do_keepalive, HOST, port, path, n_per_conn)
                 for _ in range(concurrency)
             ]
             for f in as_completed(futs):
@@ -130,7 +136,7 @@ def bench(label, port, concurrency, total, keepalive):
         actual_total = total
         with ThreadPoolExecutor(max_workers=concurrency) as pool:
             futs = [
-                pool.submit(_do_once, HOST, port, PATH)
+                pool.submit(_do_once, HOST, port, path)
                 for _ in range(total)
             ]
             done = 0
@@ -199,7 +205,7 @@ def bench(label, port, concurrency, total, keepalive):
 # ---------------------------------------------------------------
 def main():
     parser = argparse.ArgumentParser(
-        description="bench_posts: C IOCP vs Python /blog/api/posts 压测对比"
+        description="bench_posts: C IOCP vs Python 压测对比"
     )
     parser.add_argument("concurrency", nargs="?", type=int, default=64,
                         help="并发线程数 (default: 64)")
@@ -211,6 +217,8 @@ def main():
                         help="只测某一方 (c=C服务器, python=Python服务器)")
     parser.add_argument("--warmup", type=int, default=20,
                         help="每个服务器的预热请求数 (default: 20)")
+    parser.add_argument("--endpoint", choices=["posts", "post"], default="posts",
+                        help="测试端点: posts=/blog/api/posts  post=/blog/api/post?id=8大负载 (default: posts)")
     args = parser.parse_args()
 
     CONCURRENCY = args.concurrency
@@ -218,11 +226,12 @@ def main():
     KEEPALIVE   = args.keepalive
     ONLY        = args.only
     WARMUP      = args.warmup
+    BENCH_PATH  = PATH_SINGLE if args.endpoint == "post" else PATH
 
     w = 60
     print(f"\n{'#'*w}")
-    print(f"  bench_posts.py  —  /blog/api/posts 压测对比")
-    print(f"  并发: {CONCURRENCY}  总请求: {TOTAL}  模式: {'Keep-Alive' if KEEPALIVE else '短连接'}")
+    print(f"  bench_posts.py  —  {BENCH_PATH} 压测对比")
+    print(f"  并发: {CONCURRENCY}  总请求: {TOTAL}  模式: {'Keep-Alive' if KEEPALIVE else '短连接'}")    
     print(f"{'#'*w}\n")
 
     # ---- 连通性检查 ----
@@ -234,7 +243,7 @@ def main():
 
     reachable = []
     for label, port in targets:
-        ok, msg = verify_response(HOST, port)
+        ok, msg = verify_response(HOST, port, BENCH_PATH)
         status_icon = "✓" if ok else "✗"
         print(f"  [{status_icon}] {label:10} :{port}  {msg}")
         if ok:
@@ -250,7 +259,7 @@ def main():
     print(f"\n  预热（每服务 {WARMUP} 个请求）...")
     for label, port in reachable:
         with ThreadPoolExecutor(max_workers=min(WARMUP, CONCURRENCY)) as pool:
-            futs = [pool.submit(_do_once, HOST, port, PATH) for _ in range(WARMUP)]
+            futs = [pool.submit(_do_once, HOST, port, BENCH_PATH) for _ in range(WARMUP)]
             for f in as_completed(futs):
                 f.result()
     print("  预热完成。\n")
@@ -258,7 +267,7 @@ def main():
     # ---- 压测 ----
     results = []
     for label, port in reachable:
-        r = bench(label, port, CONCURRENCY, TOTAL, KEEPALIVE)
+        r = bench(label, port, CONCURRENCY, TOTAL, KEEPALIVE, BENCH_PATH)
         if r:
             results.append(r)
 
